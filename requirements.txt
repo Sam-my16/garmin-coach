@@ -1,0 +1,15 @@
+# Núcleo Garmin
+garminconnect==0.2.14
+garth>=0.4.46
+
+# LLM (LiteLLM: proveedor/modelo). Subido desde 1.41.0 por el modelo gemini-3.
+litellm>=1.55,<2
+
+# Bot de Telegram
+python-telegram-bot>=21.0,<22
+
+# Servidor MCP remoto. Pin a 1.x: en 2.x FastMCP pasó a MCPServer y cambió la API.
+mcp>=1.9,<2
+uvicorn>=0.30
+
+python-dotenv>=1.0.1

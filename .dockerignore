@@ -1,0 +1,11 @@
+.git
+.gitignore
+.venv/
+venv/
+__pycache__/
+*.pyc
+.env
+garmin_tokens/
+data/
+*.md
+.vscode/

@@ -1,0 +1,30 @@
+# Config de Fly.io. Ajustá `app` y `primary_region` antes del primer deploy.
+# Crear:  fly launch --no-deploy   (o editar esto a mano)
+
+app = "garmin-coach"
+primary_region = "gru"   # São Paulo; ver `fly platform regions`
+
+[build]
+
+[env]
+  GARMIN_TOKENS_DIR = "/data/garmin_tokens"
+  PORT = "8000"
+  MODEL_NAME = "gemini/gemini-3-flash-preview"
+
+# El MCP escucha acá. El bot de Telegram usa long-polling saliente (no necesita service).
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_start_machines = true
+  auto_stop_machines = "off"      # el bot debe seguir vivo para recibir mensajes
+  min_machines_running = 1
+
+# Volumen persistente para el token de Garmin (creá con:
+#   fly volumes create garmin_data --size 1 --region gru)
+[[mounts]]
+  source = "garmin_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

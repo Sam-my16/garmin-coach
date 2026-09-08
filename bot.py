@@ -1,0 +1,283 @@
+"""Bot de Telegram: le escribís y un LLM (Gemini por defecto) responde con acceso
+a tus datos de Garmin vía function-calling sobre `garmin_core`.
+
+Sólo responde a los user IDs listados en TELEGRAM_ALLOWED_IDS.
+
+Env necesarias:
+  TELEGRAM_BOT_TOKEN     token del bot (de @BotFather)
+  TELEGRAM_ALLOWED_IDS   IDs de Telegram permitidos, separados por coma
+  GOOGLE_API_KEY         (o la key del proveedor que uses)
+  MODEL_NAME             opcional, default: gemini/gemini-3-flash-preview
+  GARMIN_TOKENS_DIR      opcional, default: garmin_tokens
+
+Correr:  python bot.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from typing import Any
+
+from dotenv import load_dotenv
+from litellm import completion
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import garmin_core
+
+load_dotenv()
+
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
+)
+log = logging.getLogger("garmin-bot")
+
+MODEL_NAME = os.getenv("MODEL_NAME", "gemini/gemini-3-flash-preview")
+ALLOWED_IDS = {
+    int(x) for x in os.getenv("TELEGRAM_ALLOWED_IDS", "").replace(" ", "").split(",") if x
+}
+MAX_TOOL_ROUNDS = 6
+HISTORY_LIMIT = 20  # mensajes por chat que se recuerdan
+
+SYSTEM_PROMPT = (
+    "Sos un entrenador personal experto en salud, sueño y entrenamiento de "
+    "resistencia. Respondés en español, en tono cercano y concreto. Tenés "
+    "herramientas para consultar los datos reales de Garmin del atleta: usalas "
+    "antes de opinar sobre su estado de hoy, su sueño o sus actividades. No "
+    "inventes números; si una herramienta devuelve null, decilo. Cuando te "
+    "pidan un consejo, basate en los datos que traés y sé breve (máximo ~5 "
+    "oraciones salvo que pidan detalle)."
+)
+
+# --- Definición de tools para el LLM ------------------------------------------
+
+_DAY_PARAM = {
+    "day": {
+        "type": "string",
+        "description": "Fecha 'YYYY-MM-DD', o 'today' / 'yesterday'. Default: today.",
+    }
+}
+
+TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "daily_summary",
+            "description": "Vista general del día: pasos, calorías, FC, body battery, estrés y sueño de esa noche.",
+            "parameters": {"type": "object", "properties": _DAY_PARAM},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sleep",
+            "description": "Detalle del sueño de la noche que termina en la fecha dada (score, fases, HRV).",
+            "parameters": {"type": "object", "properties": _DAY_PARAM},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "activities",
+            "description": "Últimas actividades registradas (nombre, tipo, distancia, ritmo, FC).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Cuántas traer (1-20). Default 5."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "body_battery",
+            "description": "Curva de Body Battery del día (carga, descarga, máximo, mínimo, actual).",
+            "parameters": {"type": "object", "properties": _DAY_PARAM},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stress",
+            "description": "Resumen de estrés del día (promedio, máximo, minutos en cada nivel).",
+            "parameters": {"type": "object", "properties": _DAY_PARAM},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "hrv",
+            "description": "Estado de HRV: promedio de anoche, estado (balanced/unbalanced), baseline.",
+            "parameters": {"type": "object", "properties": _DAY_PARAM},
+        },
+    },
+]
+
+
+def _run_tool(name: str, args: dict[str, Any]) -> dict:
+    fn = garmin_core.TOOLS.get(name)
+    if fn is None:
+        return {"error": f"herramienta desconocida: {name}"}
+    try:
+        return fn(**args)
+    except garmin_core.GarminAuthError as exc:
+        return {"error": f"auth Garmin: {exc}"}
+    except garmin_core.GarminDataError as exc:
+        return {"error": f"datos Garmin: {exc}"}
+    except TypeError as exc:
+        return {"error": f"argumentos inválidos para {name}: {exc}"}
+
+
+def _agent_reply(history: list[dict[str, Any]]) -> str:
+    """Loop síncrono de function-calling. Se ejecuta en un thread aparte."""
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history]
+
+    for _ in range(MAX_TOOL_ROUNDS):
+        # Sin `temperature`: Gemini 3 desaconseja < 1.0 (loops / peor razonamiento)
+        # y otros proveedores andan bien con su default.
+        resp = completion(
+            model=MODEL_NAME,
+            messages=messages,
+            tools=TOOL_SPECS,
+            tool_choice="auto",
+        )
+        msg = resp.choices[0].message
+        tool_calls = getattr(msg, "tool_calls", None) or []
+
+        # Con tool_calls, content puede/DEBE ir None; sin ellos, nunca None.
+        assistant_entry: dict[str, Any] = {
+            "role": "assistant",
+            "content": msg.content or (None if tool_calls else ""),
+        }
+        if tool_calls:
+            assistant_entry["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in tool_calls
+            ]
+        messages.append(assistant_entry)
+
+        if not tool_calls:
+            return msg.content or "(sin respuesta)"
+
+        for tc in tool_calls:
+            try:
+                args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            result = _run_tool(tc.function.name, args)
+            log.info("tool %s(%s) -> %s", tc.function.name, args, list(result))
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.function.name,
+                    "content": json.dumps(result, ensure_ascii=False, default=str),
+                }
+            )
+
+    return "Me quedé dando vueltas consultando datos. Probá reformular la pregunta."
+
+
+# --- Handlers de Telegram ---------------------------------------------------- #
+
+def _authorized(update: Update) -> bool:
+    user = update.effective_user
+    if not user or (ALLOWED_IDS and user.id not in ALLOWED_IDS):
+        log.warning("mensaje ignorado de user_id=%s", getattr(user, "id", None))
+        return False
+    return True
+
+
+def _history(context: ContextTypes.DEFAULT_TYPE) -> list[dict[str, Any]]:
+    return context.chat_data.setdefault("history", [])
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    await update.message.reply_text(
+        "Hola. Soy tu coach con acceso a tus datos de Garmin.\n"
+        "Escribime lo que quieras, o usá /hoy, /ayer, /sueno, /actividades.\n"
+        "/reset borra el hilo de conversación."
+    )
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    context.chat_data["history"] = []
+    await update.message.reply_text("Listo, arrancamos de cero.")
+
+
+async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    if not _authorized(update):
+        return
+    history = _history(context)
+    history.append({"role": "user", "content": text})
+    del history[:-HISTORY_LIMIT]
+
+    task = asyncio.create_task(asyncio.to_thread(_agent_reply, list(history)))
+    try:
+        while not task.done():
+            # Telegram limpia el "escribiendo…" a los ~5s; lo refrescamos.
+            await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+            await asyncio.wait({task}, timeout=4.0)
+        reply = task.result()
+    except Exception as exc:  # noqa: BLE001 - queremos avisar cualquier fallo
+        log.exception("fallo generando respuesta")
+        await update.message.reply_text(f"Se me rompió algo: {exc}")
+        return
+
+    history.append({"role": "assistant", "content": reply})
+    del history[:-HISTORY_LIMIT]
+    await update.message.reply_text(reply)
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _handle(update, context, update.message.text)
+
+
+def _quick(prompt: str):
+    async def _cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await _handle(update, context, prompt)
+    return _cmd
+
+
+def main() -> None:
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise SystemExit("Falta TELEGRAM_BOT_TOKEN")
+    if not ALLOWED_IDS:
+        log.warning("TELEGRAM_ALLOWED_IDS vacío: el bot responde a CUALQUIERA.")
+
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("reset", cmd_reset))
+    app.add_handler(CommandHandler("hoy", _quick("¿Cómo vengo hoy? Dame el resumen y un consejo.")))
+    app.add_handler(CommandHandler("ayer", _quick("¿Cómo me fue ayer? Resumen y análisis.")))
+    app.add_handler(CommandHandler("sueno", _quick("¿Cómo dormí anoche? Analizá el sueño.")))
+    app.add_handler(CommandHandler("actividades", _quick("Mostrame mis últimas actividades y comentálas.")))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    log.info("bot arrancando (modelo=%s, IDs permitidos=%s)", MODEL_NAME, ALLOWED_IDS or "TODOS")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()

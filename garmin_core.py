@@ -1,0 +1,353 @@
+"""Núcleo compartido: envuelve Garmin Connect, persiste el token y expone
+funciones tipadas que devuelven dicts limpios.
+
+Lo usan tanto el bot de Telegram (`bot.py`) como el servidor MCP (`mcp_server.py`).
+
+Login:
+  - En un host desatendido NO se hace login con usuario/contraseña: se lee el
+    token guardado en `GARMIN_TOKENS_DIR`. Si no existe o expiró, se lanza
+    `GarminAuthError` con instrucciones.
+  - El primer login (que puede pedir MFA) se hace una sola vez, localmente:
+        python -m garmin_core --login
+    y después se copia la carpeta de tokens al host.
+
+CLI:
+  python -m garmin_core --login      # login inicial interactivo (resuelve MFA)
+  python -m garmin_core --selftest   # imprime resumen + sueño de hoy y ayer
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from datetime import date, timedelta
+from typing import Any, Callable, Optional
+
+from dotenv import load_dotenv
+from garminconnect import Garmin
+
+load_dotenv()
+
+DEFAULT_TOKENS_DIR = "garmin_tokens"
+
+
+class GarminAuthError(RuntimeError):
+    """El token no existe, es inválido o expiró y no se puede refrescar."""
+
+
+class GarminDataError(RuntimeError):
+    """Falló una llamada de datos a Garmin (no es un problema de auth)."""
+
+
+# --------------------------------------------------------------------------- #
+# Cliente / autenticación
+# --------------------------------------------------------------------------- #
+
+_CLIENT: Optional[Garmin] = None
+
+
+def tokens_dir() -> str:
+    return os.getenv("GARMIN_TOKENS_DIR", DEFAULT_TOKENS_DIR)
+
+
+def _prompt_mfa() -> str:
+    return input("Código MFA de Garmin (Enter si tu cuenta no usa MFA): ").strip()
+
+
+def _resume_from_tokens(path: str) -> Garmin:
+    client = Garmin()
+    client.login(path)  # garminconnect lee el token vía garth y refresca si hace falta
+    return client
+
+
+def _fresh_login(path: str, prompt_mfa: Callable[[], str]) -> Garmin:
+    email = os.getenv("GARMIN_EMAIL")
+    password = os.getenv("GARMIN_PASSWORD")
+    if not email or not password:
+        raise GarminAuthError(
+            "No hay token guardado y faltan GARMIN_EMAIL / GARMIN_PASSWORD en el "
+            "entorno para hacer el login inicial."
+        )
+    # garminconnect 0.2.14 no expone prompt_mfa; usamos su cliente garth directo.
+    staging = Garmin(email, password)
+    staging.garth.login(email, password, prompt_mfa=prompt_mfa)
+    os.makedirs(path, exist_ok=True)
+    staging.garth.dump(path)
+    print(f"Token de Garmin guardado en '{path}'.")
+    return _resume_from_tokens(path)
+
+
+def get_client(*, force: bool = False, allow_interactive_login: bool = False) -> Garmin:
+    """Devuelve un cliente Garmin autenticado, cacheado a nivel módulo.
+
+    - `force=True` descarta el cache y reintenta (útil tras un error de auth).
+    - `allow_interactive_login=True` habilita el login con credenciales + MFA;
+      sólo debe usarse desde el CLI local, nunca en el host.
+    """
+    global _CLIENT
+    if _CLIENT is not None and not force:
+        return _CLIENT
+
+    path = tokens_dir()
+    if os.path.isdir(path):
+        try:
+            _CLIENT = _resume_from_tokens(path)
+            return _CLIENT
+        except Exception as exc:  # token corrupto / expirado / sin refresh
+            if not allow_interactive_login:
+                raise GarminAuthError(
+                    f"El token en '{path}' no sirve ({exc}). Re-generalo localmente "
+                    f"con:  python -m garmin_core --login   y copiá la carpeta al host."
+                ) from exc
+    elif not allow_interactive_login:
+        raise GarminAuthError(
+            f"No hay token en '{path}'. Generalo localmente con:  "
+            f"python -m garmin_core --login   y copiá la carpeta al host."
+        )
+
+    _CLIENT = _fresh_login(path, _prompt_mfa)
+    return _CLIENT
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+def _cdate(day: Optional[str | int] = None) -> str:
+    """Normaliza `day` a 'YYYY-MM-DD'.
+
+    Acepta: None/"today" -> hoy, "yesterday" -> ayer, un entero N -> hace N días,
+    o directamente 'YYYY-MM-DD'.
+    """
+    if day is None or day == "today":
+        return date.today().isoformat()
+    if day == "yesterday":
+        return (date.today() - timedelta(days=1)).isoformat()
+    if isinstance(day, int):
+        return (date.today() - timedelta(days=day)).isoformat()
+    return str(day)
+
+
+def _dig(obj: Any, *path: str) -> Any:
+    for key in path:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def _call(client: Garmin, method: str, *args: Any) -> Any:
+    try:
+        return getattr(client, method)(*args)
+    except Exception as exc:
+        raise GarminDataError(f"{method}{args} falló: {exc}") from exc
+
+
+def _round(value: Any, digits: int = 1) -> Any:
+    return round(value, digits) if isinstance(value, (int, float)) else value
+
+
+# --------------------------------------------------------------------------- #
+# Funciones de datos (devuelven dicts JSON-serializables)
+# --------------------------------------------------------------------------- #
+
+def sleep(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
+    """Resumen de sueño de la noche que termina en `day` (default: hoy)."""
+    client = client or get_client()
+    cdate = _cdate(day)
+    data = _call(client, "get_sleep_data", cdate) or {}
+    dto = data.get("dailySleepDTO") or {}
+
+    # El score real de Garmin está anidado; el 'sleepScore' plano casi nunca existe.
+    score = (
+        _dig(dto, "sleepScores", "overall", "value")
+        or dto.get("sleepScore")
+    )
+    qualifier = _dig(dto, "sleepScores", "overall", "qualifierKey")
+
+    def _min(seconds: Any) -> Any:
+        return round(seconds / 60) if isinstance(seconds, (int, float)) else None
+
+    return {
+        "date": cdate,
+        "sleep_score": score,
+        "quality": qualifier,
+        "total_sleep_min": _min(dto.get("sleepTimeSeconds")),
+        "deep_min": _min(dto.get("deepSleepSeconds")),
+        "light_min": _min(dto.get("lightSleepSeconds")),
+        "rem_min": _min(dto.get("remSleepSeconds")),
+        "awake_min": _min(dto.get("awakeSleepSeconds")),
+        "resting_hr": data.get("restingHeartRate"),
+        "avg_overnight_hrv": data.get("avgOvernightHrv"),
+        "body_battery_change": data.get("bodyBatteryChange"),
+    }
+
+
+def daily_summary(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
+    """Vista general del día: actividad, corazón, energía, y sueño de esa noche."""
+    client = client or get_client()
+    cdate = _cdate(day)
+    stats = _call(client, "get_stats", cdate) or {}
+
+    intense = None
+    mod, vig = stats.get("moderateIntensityMinutes"), stats.get("vigorousIntensityMinutes")
+    if isinstance(mod, (int, float)) or isinstance(vig, (int, float)):
+        intense = (mod or 0) + (vig or 0)
+
+    summary = {
+        "date": cdate,
+        "steps": stats.get("totalSteps"),
+        "step_goal": stats.get("dailyStepGoal"),
+        "distance_km": _round((stats.get("totalDistanceMeters") or 0) / 1000, 2),
+        "floors_climbed": stats.get("floorsAscended"),
+        "intense_minutes": intense,
+        "calories_total": stats.get("totalKilocalories"),
+        "calories_active": stats.get("activeKilocalories"),
+        "resting_hr": stats.get("restingHeartRate"),
+        "min_hr": stats.get("minHeartRate"),
+        "max_hr": stats.get("maxHeartRate"),
+        "body_battery_high": stats.get("bodyBatteryHighestValue"),
+        "body_battery_low": stats.get("bodyBatteryLowestValue"),
+        "avg_stress": stats.get("averageStressLevel"),
+        "spo2_avg": stats.get("averageSpo2"),
+    }
+
+    try:
+        s = sleep(day, client=client)
+        summary["sleep_score"] = s.get("sleep_score")
+        summary["total_sleep_min"] = s.get("total_sleep_min")
+    except GarminDataError:
+        summary["sleep_score"] = None
+        summary["total_sleep_min"] = None
+
+    return summary
+
+
+def activities(limit: int = 5, *, client: Optional[Garmin] = None) -> dict:
+    """Últimas `limit` actividades registradas."""
+    client = client or get_client()
+    limit = max(1, min(int(limit), 20))
+    raw = _call(client, "get_activities", 0, limit) or []
+
+    out = []
+    for a in raw:
+        dur_s = a.get("duration") or 0
+        dist_m = a.get("distance") or 0
+        pace = None
+        if dist_m and dur_s:
+            pace_s_per_km = dur_s / (dist_m / 1000)
+            pace = f"{int(pace_s_per_km // 60)}:{int(pace_s_per_km % 60):02d}/km"
+        out.append({
+            "name": a.get("activityName"),
+            "type": _dig(a, "activityType", "typeKey"),
+            "start": a.get("startTimeLocal"),
+            "distance_km": _round(dist_m / 1000, 2),
+            "duration_min": _round(dur_s / 60, 1),
+            "avg_hr": a.get("averageHR"),
+            "max_hr": a.get("maxHR"),
+            "calories": a.get("calories"),
+            "avg_pace": pace,
+            "elevation_gain_m": _round(a.get("elevationGain")),
+        })
+    return {"count": len(out), "activities": out}
+
+
+def body_battery(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
+    """Curva de Body Battery del día."""
+    client = client or get_client()
+    cdate = _cdate(day)
+    raw = _call(client, "get_body_battery", cdate, cdate) or []
+    day0 = raw[0] if raw else {}
+    levels = day0.get("bodyBatteryValuesArray") or []
+    nums = [v[1] for v in levels if isinstance(v, list) and len(v) > 1 and isinstance(v[1], (int, float))]
+    return {
+        "date": cdate,
+        "charged": day0.get("charged"),
+        "drained": day0.get("drained"),
+        "highest": max(nums) if nums else None,
+        "lowest": min(nums) if nums else None,
+        "current": nums[-1] if nums else None,
+    }
+
+
+def stress(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
+    """Resumen de estrés del día."""
+    client = client or get_client()
+    cdate = _cdate(day)
+    data = _call(client, "get_stress_data", cdate) or {}
+    return {
+        "date": cdate,
+        "avg_stress": data.get("avgStressLevel"),
+        "max_stress": data.get("maxStressLevel"),
+        "rest_minutes": _round((data.get("restStressDuration") or 0) / 60),
+        "low_minutes": _round((data.get("lowStressDuration") or 0) / 60),
+        "medium_minutes": _round((data.get("mediumStressDuration") or 0) / 60),
+        "high_minutes": _round((data.get("highStressDuration") or 0) / 60),
+    }
+
+
+def hrv(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
+    """Estado de HRV (variabilidad de la frecuencia cardíaca)."""
+    client = client or get_client()
+    cdate = _cdate(day)
+    data = _call(client, "get_hrv_data", cdate) or {}
+    summary = data.get("hrvSummary") or {}
+    return {
+        "date": cdate,
+        "last_night_avg": summary.get("lastNightAvg"),
+        "last_night_high": summary.get("lastNight5MinHigh"),
+        "status": summary.get("status"),
+        "weekly_avg": summary.get("weeklyAvg"),
+        "baseline_low": _dig(summary, "baseline", "lowUpper"),
+        "baseline_high": _dig(summary, "baseline", "balancedUpper"),
+    }
+
+
+# Mapa nombre -> (función, descripción) para exponer como tools MCP / function-calling.
+TOOLS: dict[str, Callable[..., dict]] = {
+    "daily_summary": daily_summary,
+    "sleep": sleep,
+    "activities": activities,
+    "body_battery": body_battery,
+    "stress": stress,
+    "hrv": hrv,
+}
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def _selftest() -> None:
+    client = get_client()
+    for label, day in (("HOY", "today"), ("AYER", "yesterday")):
+        print(f"\n===== {label} =====")
+        print("daily_summary:", json.dumps(daily_summary(day, client=client), ensure_ascii=False, indent=2))
+        print("sleep:", json.dumps(sleep(day, client=client), ensure_ascii=False, indent=2))
+    # Vuelco crudo del sueño para confirmar la ruta de la clave del score.
+    raw = client.get_sleep_data(_cdate("yesterday")) or {}
+    dto = raw.get("dailySleepDTO") or {}
+    print("\n----- sleep_data.dailySleepDTO.sleepScores (crudo) -----")
+    print(json.dumps(dto.get("sleepScores"), ensure_ascii=False, indent=2))
+
+
+def _login() -> None:
+    get_client(force=True, allow_interactive_login=True)
+    print("\nOK. Copiá la carpeta de tokens al host (Fly volume / VPS).")
+    print(f"Carpeta: {os.path.abspath(tokens_dir())}")
+
+
+def main(argv: list[str]) -> int:
+    if "--login" in argv:
+        _login()
+        return 0
+    if "--selftest" in argv:
+        _selftest()
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
