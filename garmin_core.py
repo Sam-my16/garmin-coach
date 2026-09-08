@@ -22,14 +22,18 @@ import json
 import os
 import sys
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from dotenv import load_dotenv
 from garminconnect import Garmin
 
-load_dotenv()
+# Rutas ancladas a la carpeta del proyecto: así funciona sin importar desde
+# dónde se lance (p. ej. Claude Desktop arranca el MCP con un cwd cualquiera).
+_HERE = Path(__file__).resolve().parent
+load_dotenv(_HERE / ".env")
 
-DEFAULT_TOKENS_DIR = "garmin_tokens"
+DEFAULT_TOKENS_DIR = str(_HERE / "garmin_tokens")
 
 
 class GarminAuthError(RuntimeError):

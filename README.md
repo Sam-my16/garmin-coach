@@ -1,104 +1,112 @@
-# Garmin Coach — Telegram + MCP
+# Garmin Coach — Telegram + MCP (local)
 
-Acceso on-demand a tus datos de Garmin Connect, con la PC apagada:
+Acceso a tus datos de Garmin Connect mientras tu PC está encendida:
 
 - **`bot.py`** — bot de Telegram. Le escribís y un LLM (Gemini por defecto)
-  responde consultando tus datos reales de Garmin vía function-calling.
-- **`mcp_server.py`** — servidor MCP remoto (HTTP) para conectar tus datos a
-  Claude (custom connector), ChatGPT (developer mode), etc.
-- **`garmin_core.py`** — núcleo compartido: wrapper de Garmin + persistencia de token.
-- **`main.py`** — uso local rápido por consola (resumen del día + consejo).
-- **`run.py`** — arranca bot + MCP juntos en un proceso (lo que corre en el host).
+  responde consultando tus datos reales de Garmin.
+- **`mcp_server.py`** — servidor MCP: se conecta a Claude Desktop (por stdio, en
+  la misma PC) o se expone por HTTP a otras máquinas/ChatGPT.
+- **`garmin_core.py`** — núcleo: wrapper de Garmin + persistencia de token.
+- **`main.py`** — uso rápido por consola (resumen del día + consejo).
+- **`start.bat`** — doble clic para arrancar el bot.
+- **`run.py`**, **`Dockerfile`**, **`fly.toml`** — sólo si algún día lo querés en
+  la nube (ver el final).
 
-## Componentes de datos (tools)
+## Tools disponibles
 
 `daily_summary` · `sleep` · `activities` · `body_battery` · `stress` · `hrv`
-(todas aceptan `day` = `today` / `yesterday` / `YYYY-MM-DD`; `activities` acepta `limit`).
+(`day` = `today` / `yesterday` / `YYYY-MM-DD`; `activities` acepta `limit`).
 
-## Puesta en marcha
+---
 
-### 1. Entorno local
+## Puesta en marcha (una sola vez)
 
-```bash
-python -m venv .venv && .venv\Scripts\activate    # o usar el conda env garmin_env
-pip install -r requirements.txt
-copy .env.example .env                            # y completar valores
+### 1. Dependencias
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 ```
 
-En `.env` como mínimo: `GARMIN_EMAIL`, `GARMIN_PASSWORD`, `GOOGLE_API_KEY`.
+### 2. Configurar `.env`
 
-### 2. Login inicial de Garmin (una vez, local — resuelve MFA)
-
-```bash
-python -m garmin_core --login
+```powershell
+copy .env.example .env
 ```
 
-Crea la carpeta `garmin_tokens/`. Verificá que baja datos:
+Editá `.env` y completá: `GARMIN_EMAIL`, `GARMIN_PASSWORD`, `GOOGLE_API_KEY`,
+`TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_IDS`.
 
-```bash
-python -m garmin_core --selftest
+- **Bot de Telegram**: hablá con **@BotFather** → `/newbot` → copiá el token.
+- **Tu ID**: hablá con **@userinfobot** → copiá el número.
+
+### 3. Login de Garmin (resuelve MFA)
+
+```powershell
+.venv\Scripts\python -m garmin_core --login
 ```
 
-(Confirmá que `sleep_score` **no** es `null`.)
+Crea `garmin_tokens/`. Verificá que baja datos (que `sleep_score` no sea `null`):
 
-### 3. Bot de Telegram
-
-1. Hablale a **@BotFather** → `/newbot` → copiá el token a `TELEGRAM_BOT_TOKEN`.
-2. Hablale a **@userinfobot** → copiá tu ID numérico a `TELEGRAM_ALLOWED_IDS`.
-3. `python bot.py` y escribile al bot: `/hoy`, o "¿cómo dormí anoche?".
-
-### 4. Servidor MCP (local)
-
-```bash
-set MCP_AUTH_TOKEN=una-cadena-larga
-python mcp_server.py            # http://localhost:8000/mcp
-python mcp_server.py --stdio    # para el MCP Inspector
+```powershell
+.venv\Scripts\python -m garmin_core --selftest
 ```
 
-## Deploy en Fly.io (host siempre encendido)
+---
 
-Requisito: [flyctl](https://fly.io/docs/flyctl/install/) y `fly auth login`.
+## Uso diario
 
-```bash
-fly launch --no-deploy                                   # ajustá app/region; ya hay fly.toml
-fly volumes create garmin_data --size 1 --region gru     # misma region que primary_region
+### Bot de Telegram
 
-fly secrets set \
-  GARMIN_EMAIL=... GARMIN_PASSWORD=... \
-  GOOGLE_API_KEY=... \
-  TELEGRAM_BOT_TOKEN=... TELEGRAM_ALLOWED_IDS=123456789 \
-  MCP_AUTH_TOKEN=una-cadena-larga
+Doble clic en **`start.bat`** (o `.venv\Scripts\python bot.py`). Mientras esa
+ventana esté abierta, escribile al bot desde el celular: `/hoy`, `/sueno`, o
+texto libre ("¿entreno hoy?"). Cerrá la ventana para apagarlo.
 
-fly deploy
+Para que arranque solo al prender la PC: `Win+R` → `shell:startup` → pegá un
+acceso directo a `start.bat`.
+
+### Claude Desktop (MCP por stdio — no necesita token ni servidor)
+
+Editá `%APPDATA%\Claude\claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "garmin": {
+      "command": "C:\\Users\\USUARIO\\Desktop\\garmin\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\Users\\USUARIO\\Desktop\\garmin\\mcp_server.py", "--stdio"]
+    }
+  }
+}
 ```
 
-### Sembrar el token de Garmin en el volumen
+Reiniciá Claude Desktop. Preguntale "¿cuántos pasos di hoy?" y usa la tool.
+(Claude arranca y para el proceso solo; no hace falta `start.bat` para esto.)
 
-El login con MFA **no** se hace en el host. Copiá el `garmin_tokens/` local:
+### Consola
 
-```bash
-fly ssh console -C "mkdir -p /data/garmin_tokens"
-fly ssh sftp shell
-  put garmin_tokens/oauth1_token.json /data/garmin_tokens/oauth1_token.json
-  put garmin_tokens/oauth2_token.json /data/garmin_tokens/oauth2_token.json
-  exit
-fly apps restart garmin-coach
+```powershell
+.venv\Scripts\python main.py
+.venv\Scripts\python main.py --day yesterday --no-ai
 ```
 
-`fly logs` no debería mostrar `GarminAuthError`. Escribile al bot desde el
-celular con la PC apagada.
+---
 
-### Conectar a Claude
+## Mantenimiento
 
-Settings → Connectors → *Add custom connector* →
-`https://garmin-coach.fly.dev/mcp`, header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+- El token de Garmin se refresca solo (~1 año). Si el bot empieza a devolver
+  errores de auth, repetí el paso 3.
+- Cambiar de modelo: `MODEL_NAME` en `.env` (formato LiteLLM `proveedor/modelo`)
+  + la API key correspondiente.
 
-## Notas
+---
 
-- **Auth de Garmin desde datacenter**: el host nunca hace login completo, sólo
-  refresca el token sembrado (el refresh dura ~1 año). Si se rompe, repetí el
-  paso 2 local y volvé a sembrar. Fallback: correr `run.py` en una Raspberry Pi.
-- La app de Gemini todavía no toma servidores MCP arbitrarios; ese caso lo cubre
-  el bot de Telegram (que ya usa Gemini).
-- Cambiar de modelo: `MODEL_NAME` (formato LiteLLM `proveedor/modelo`) + la API
-  key correspondiente.
+## Opcional: correrlo en la nube (PC apagada)
+
+Si más adelante querés que ande sin la PC, están `run.py` (bot + MCP juntos),
+`Dockerfile` y `fly.toml` para deploy en Fly.io con volumen persistente para el
+token. Resumen: `fly launch --no-deploy` → `fly volumes create garmin_data
+--size 1` → `fly secrets set ...` (incluí `MCP_AUTH_TOKEN`) → `fly deploy` →
+sembrar `garmin_tokens/oauth1_token.json` y `oauth2_token.json` en `/data/
+garmin_tokens/` con `fly ssh sftp`. El login con MFA se hace local; en la nube
+sólo se refresca el token.

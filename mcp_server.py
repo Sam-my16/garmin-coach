@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
 import garmin_core
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN")
 HOST = os.getenv("MCP_HOST", "0.0.0.0")

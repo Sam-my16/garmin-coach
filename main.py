@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import argparse
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 from litellm import completion
 
 import garmin_core
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 
 def _format(summary: dict, sleep: dict) -> str:
