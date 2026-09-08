@@ -46,7 +46,7 @@ MODEL_NAME = os.getenv("MODEL_NAME", "gemini/gemini-3-flash-preview")
 ALLOWED_IDS = {
     int(x) for x in os.getenv("TELEGRAM_ALLOWED_IDS", "").replace(" ", "").split(",") if x
 }
-MAX_TOOL_ROUNDS = 6
+MAX_TOOL_ROUNDS = 4
 HISTORY_LIMIT = 20  # mensajes por chat que se recuerdan
 
 SYSTEM_PROMPT = (
@@ -231,12 +231,12 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
     history.append({"role": "user", "content": text})
     del history[:-HISTORY_LIMIT]
 
-    task = asyncio.create_task(asyncio.to_thread(_agent_reply, list(history)))
+    task = asyncio.ensure_future(asyncio.to_thread(_agent_reply, list(history)))
     try:
         while not task.done():
             # Telegram limpia el "escribiendo…" a los ~5s; lo refrescamos.
             await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
-            await asyncio.wait({task}, timeout=4.0)
+            await asyncio.sleep(4.0)
         reply = task.result()
     except Exception as exc:  # noqa: BLE001 - queremos avisar cualquier fallo
         log.exception("fallo generando respuesta")
