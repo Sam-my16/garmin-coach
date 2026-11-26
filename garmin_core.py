@@ -267,6 +267,95 @@ def activities(limit: int = 5, *, client: Optional[Garmin] = None) -> dict:
     return {"count": len(out), "activities": out}
 
 
+def _pace(seconds: Any, meters: Any) -> tuple[Any, Any]:
+    """(segundos por km, 'm:ss') o (None, None) si no hay datos."""
+    if not seconds or not meters:
+        return None, None
+    s_km = seconds / (meters / 1000)
+    return round(s_km, 1), f"{int(s_km // 60)}:{int(round(s_km % 60)) % 60:02d}"
+
+
+def _lap(i: int, lap: dict) -> dict:
+    dist = lap.get("distance") or 0
+    secs = lap.get("movingDuration") or lap.get("duration") or 0
+    pace_s, pace = _pace(secs, dist)
+    return {
+        "n": i,
+        "distance_m": _round(dist, 0),
+        "time_s": _round(secs, 1),
+        "pace": pace,
+        "pace_s_per_km": pace_s,
+        "avg_hr": lap.get("averageHR"),
+        "max_hr": lap.get("maxHR"),
+        "avg_power_w": _round(lap.get("averagePower"), 0),
+        "cadence_spm": _round(lap.get("averageRunCadence"), 0),
+        "elev_gain_m": _round(lap.get("elevationGain")),
+        "elev_loss_m": _round(lap.get("elevationLoss")),
+        "ground_contact_ms": _round(lap.get("groundContactTime"), 0),
+        "stride_cm": _round(lap.get("strideLength"), 0),
+    }
+
+
+def activity_detail(
+    day: Optional[str | int] = None,
+    sport: Optional[str] = None,
+    *,
+    client: Optional[Garmin] = None,
+) -> dict:
+    """Actividades de un día con métricas completas y vueltas (laps).
+
+    `sport` filtra por tipo de Garmin (substring: 'running', 'cycling', ...).
+    """
+    client = client or get_client()
+    d = _cdate(day)
+    raw = _call(client, "get_activities_by_date", d, d) or []
+    if sport:
+        raw = [a for a in raw if sport.lower() in (_dig(a, "activityType", "typeKey") or "")]
+
+    out = []
+    for a in raw:
+        aid = a.get("activityId")
+        dist = a.get("distance") or 0
+        moving = a.get("movingDuration") or a.get("duration") or 0
+        _, pace = _pace(moving, dist)
+        gap_speed = a.get("avgGradeAdjustedSpeed")
+        _, gap = _pace(1000 / gap_speed, 1000) if gap_speed else (None, None)
+        try:
+            laps = (client.get_activity_splits(aid) or {}).get("lapDTOs") or []
+        except Exception:  # noqa: BLE001 - las vueltas son opcionales
+            laps = []
+        out.append({
+            "activity_id": aid,
+            "name": a.get("activityName"),
+            "type": _dig(a, "activityType", "typeKey"),
+            "start": a.get("startTimeLocal"),
+            "distance_km": _round(dist / 1000, 2),
+            "moving_time_min": _round(moving / 60, 1),
+            "avg_pace": pace,
+            "grade_adjusted_pace": gap,
+            "avg_hr": a.get("averageHR"),
+            "max_hr": a.get("maxHR"),
+            "avg_power_w": a.get("avgPower"),
+            "norm_power_w": a.get("normPower"),
+            "cadence_spm": _round(a.get("averageRunningCadenceInStepsPerMinute"), 0),
+            "stride_cm": _round(a.get("avgStrideLength"), 0),
+            "ground_contact_ms": _round(a.get("avgGroundContactTime"), 0),
+            "vertical_ratio_pct": _round(a.get("avgVerticalRatio")),
+            "elevation_gain_m": _round(a.get("elevationGain")),
+            "calories": a.get("calories"),
+            "aerobic_te": _round(a.get("aerobicTrainingEffect")),
+            "anaerobic_te": _round(a.get("anaerobicTrainingEffect")),
+            "te_label": a.get("trainingEffectLabel"),
+            "training_load": _round(a.get("activityTrainingLoad"), 0),
+            "hr_zone_min": {
+                f"z{z}": _round((a.get(f"hrTimeInZone_{z}") or 0) / 60)
+                for z in range(1, 6)
+            },
+            "laps": [_lap(i, lap) for i, lap in enumerate(laps, 1)],
+        })
+    return {"date": d, "count": len(out), "activities": out}
+
+
 def body_battery(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
     """Curva de Body Battery del día."""
     client = client or get_client()
@@ -323,6 +412,7 @@ TOOLS: dict[str, Callable[..., dict]] = {
     "daily_summary": daily_summary,
     "sleep": sleep,
     "activities": activities,
+    "activity_detail": activity_detail,
     "body_battery": body_battery,
     "stress": stress,
     "hrv": hrv,

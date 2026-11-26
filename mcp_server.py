@@ -57,6 +57,17 @@ def activities(limit: int = 5) -> dict:
 
 
 @mcp.tool()
+def activity_detail(day: str | None = None, sport: str | None = None) -> dict:
+    """Actividades de una fecha con métricas completas y todas sus vueltas
+    (distancia, tiempo, ritmo, FC, potencia, cadencia, desnivel).
+
+    `day`: 'YYYY-MM-DD', 'today' o 'yesterday'. `sport`: filtro opcional
+    ('running', 'cycling', ...).
+    """
+    return garmin_core.activity_detail(day, sport)
+
+
+@mcp.tool()
 def body_battery(day: str | None = None) -> dict:
     """Curva de Body Battery del día (carga, descarga, máximo, mínimo, actual)."""
     return garmin_core.body_battery(day)

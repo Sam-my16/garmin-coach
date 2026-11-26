@@ -4,8 +4,9 @@ garminconnect==0.3.2
 # LLM (LiteLLM: proveedor/modelo). Subido desde 1.41.0 por el modelo gemini-3.
 litellm>=1.55,<2
 
-# Bot de Telegram
+# Bot de Telegram (+ gráficos PNG)
 python-telegram-bot>=21.0,<22
+matplotlib>=3.8
 
 # Servidor MCP remoto. Pin a 1.x: en 2.x FastMCP pasó a MCPServer y cambió la API.
 mcp>=1.9,<2

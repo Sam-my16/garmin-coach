@@ -34,6 +34,7 @@ from telegram.ext import (
     filters,
 )
 
+import charts
 import garmin_core
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -47,8 +48,10 @@ MODEL_NAME = os.getenv("MODEL_NAME", "gemini/gemini-3-flash-preview")
 ALLOWED_IDS = {
     int(x) for x in os.getenv("TELEGRAM_ALLOWED_IDS", "").replace(" ", "").split(",") if x
 }
-MAX_TOOL_ROUNDS = 4
+MAX_TOOL_ROUNDS = 6  # p. ej. detalle de 2 fechas + 1-2 gráficos
 HISTORY_LIMIT = 20  # mensajes por chat que se recuerdan
+MAX_CHARTS = 4  # por respuesta
+TELEGRAM_TEXT_LIMIT = 4000  # Telegram corta en 4096
 
 SYSTEM_PROMPT = (
     "Sos un entrenador personal experto en salud, sueño y entrenamiento de "
@@ -57,7 +60,14 @@ SYSTEM_PROMPT = (
     "antes de opinar sobre su estado de hoy, su sueño o sus actividades. No "
     "inventes números; si una herramienta devuelve null, decilo. Cuando te "
     "pidan un consejo, basate en los datos que traés y sé breve (máximo ~5 "
-    "oraciones salvo que pidan detalle)."
+    "oraciones salvo que pidan detalle). Para analizar un entrenamiento puntual "
+    "(vueltas, repeticiones, potencia, zonas) usá activity_detail con la fecha. "
+    "Si piden un gráfico o una comparación visual, usá make_chart con los "
+    "valores tal como vienen de las herramientas (para ritmo, pace_s_per_km y "
+    "y_format='pace'); el gráfico le llega al usuario como imagen, así que en "
+    "el texto comentá lo que muestra sin repetir todos los números. Para "
+    "identificar repeticiones, agrupá vueltas de distancia parecida (p. ej. "
+    "las de ~120 m o las de 1000 m) y numeralas en orden."
 )
 
 # --- Definición de tools para el LLM ------------------------------------------
@@ -102,6 +112,29 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "activity_detail",
+            "description": (
+                "Actividades de una fecha con métricas completas (potencia, dinámica de "
+                "carrera, training effect, carga, minutos por zona de FC) y todas sus "
+                "vueltas: distancia, tiempo, ritmo (pace y pace_s_per_km), FC, potencia, "
+                "cadencia y desnivel. Usala para analizar o comparar entrenamientos."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    **_DAY_PARAM,
+                    "sport": {
+                        "type": "string",
+                        "description": "Filtro opcional por tipo: 'running', 'cycling', 'swimming'...",
+                    },
+                },
+            },
+        },
+    },
+    charts.CHART_SPEC,
+    {
+        "type": "function",
+        "function": {
             "name": "body_battery",
             "description": "Curva de Body Battery del día (carga, descarga, máximo, mínimo, actual).",
             "parameters": {"type": "object", "properties": _DAY_PARAM},
@@ -140,8 +173,29 @@ def _run_tool(name: str, args: dict[str, Any]) -> dict:
         return {"error": f"argumentos inválidos para {name}: {exc}"}
 
 
-def _agent_reply(history: list[dict[str, Any]]) -> str:
-    """Loop síncrono de function-calling. Se ejecuta en un thread aparte."""
+def _make_chart(args: dict[str, Any], images: list[bytes]) -> dict:
+    if len(images) >= MAX_CHARTS:
+        return {"error": f"máximo {MAX_CHARTS} gráficos por respuesta"}
+    try:
+        png = charts.render_chart(
+            title=args.get("title") or "",
+            x_labels=[str(x) for x in args.get("x_labels") or []],
+            series=args.get("series") or [],
+            kind=args.get("kind") or "line",
+            y_label=args.get("y_label"),
+            y_format=args.get("y_format") or "number",
+        )
+    except Exception as exc:  # noqa: BLE001 - devolvemos el error al LLM para que corrija
+        return {"error": f"no pude armar el gráfico: {exc}"}
+    images.append(png)
+    return {"ok": True, "chart_number": len(images), "note": "el gráfico se le envía al usuario como imagen"}
+
+
+def _agent_reply(history: list[dict[str, Any]], images: list[bytes]) -> str:
+    """Loop síncrono de function-calling. Se ejecuta en un thread aparte.
+
+    Los gráficos que genere el modelo se acumulan en `images` (PNG).
+    """
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history]
 
     for _ in range(MAX_TOOL_ROUNDS):
@@ -180,7 +234,10 @@ def _agent_reply(history: list[dict[str, Any]]) -> str:
                 args = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
                 args = {}
-            result = _run_tool(tc.function.name, args)
+            if tc.function.name == "make_chart":
+                result = _make_chart(args, images)
+            else:
+                result = _run_tool(tc.function.name, args)
             log.info("tool %s(%s) -> %s", tc.function.name, args, list(result))
             messages.append(
                 {
@@ -214,6 +271,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Hola. Soy tu coach con acceso a tus datos de Garmin.\n"
         "Escribime lo que quieras, o usá /hoy, /ayer, /sueno, /actividades.\n"
+        "También puedo analizar un entrenamiento por fecha y mandarte gráficos "
+        "(p. ej. «compará en un gráfico el ritmo de los 4×1 km del 18/11 y el 25/11»).\n"
         "/reset borra el hilo de conversación."
     )
 
@@ -232,7 +291,8 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
     history.append({"role": "user", "content": text})
     del history[:-HISTORY_LIMIT]
 
-    task = asyncio.ensure_future(asyncio.to_thread(_agent_reply, list(history)))
+    images: list[bytes] = []
+    task = asyncio.ensure_future(asyncio.to_thread(_agent_reply, list(history), images))
     try:
         while not task.done():
             # Telegram limpia el "escribiendo…" a los ~5s; lo refrescamos.
@@ -246,7 +306,11 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
 
     history.append({"role": "assistant", "content": reply})
     del history[:-HISTORY_LIMIT]
-    await update.message.reply_text(reply)
+    for png in images:
+        await update.message.reply_photo(photo=png)
+    reply = reply.replace("**", "")  # sin parse_mode, Telegram mostraría los asteriscos
+    for i in range(0, len(reply), TELEGRAM_TEXT_LIMIT):
+        await update.message.reply_text(reply[i : i + TELEGRAM_TEXT_LIMIT])
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
