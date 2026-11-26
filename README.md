@@ -1,4 +1,14 @@
-# Garmin Coach — Telegram + MCP (local)
+# Garmin Coach — Telegram + MCP
+
+> **English summary.** A personal running/health coach on top of your own
+> Garmin Connect data. A Telegram bot lets you chat with an LLM (Gemini by
+> default, any [LiteLLM](https://github.com/BerriAI/litellm) model works) that
+> calls tools to read your sleep, HRV, Body Battery, stress, daily summary and
+> activities — including per-lap detail for any date — and can reply with
+> matplotlib charts (e.g. "compare the pace of my 4×1 km from Nov 18 and 25").
+> The same tools are exposed as an MCP server for Claude Desktop or any MCP
+> client. Runs locally (Windows-friendly) or on Fly.io. Docs below are in
+> Spanish; the code is small and commented.
 
 Acceso a tus datos de Garmin Connect mientras tu PC está encendida:
 
@@ -7,6 +17,7 @@ Acceso a tus datos de Garmin Connect mientras tu PC está encendida:
 - **`mcp_server.py`** — servidor MCP: se conecta a Claude Desktop (por stdio, en
   la misma PC) o se expone por HTTP a otras máquinas/ChatGPT.
 - **`garmin_core.py`** — núcleo: wrapper de Garmin + persistencia de token.
+- **`charts.py`** — gráficos PNG (matplotlib) que el bot manda por Telegram.
 - **`main.py`** — uso rápido por consola (resumen del día + consejo).
 - **`start.bat`** — doble clic para arrancar el bot.
 - **`run.py`**, **`Dockerfile`**, **`fly.toml`** — sólo si algún día lo querés en
@@ -14,8 +25,13 @@ Acceso a tus datos de Garmin Connect mientras tu PC está encendida:
 
 ## Tools disponibles
 
-`daily_summary` · `sleep` · `activities` · `body_battery` · `stress` · `hrv`
-(`day` = `today` / `yesterday` / `YYYY-MM-DD`; `activities` acepta `limit`).
+`daily_summary` · `sleep` · `activities` · `activity_detail` · `body_battery` ·
+`stress` · `hrv` (`day` = `today` / `yesterday` / `YYYY-MM-DD`; `activities`
+acepta `limit`; `activity_detail` trae las actividades de una fecha con todas
+sus vueltas y acepta `sport`, p. ej. `running`).
+
+El bot además tiene `make_chart`: le pedís un gráfico ("graficame el ritmo de
+las 20 cuestas del 18/11 contra el 25/11") y te lo manda como imagen.
 
 ---
 
@@ -67,14 +83,15 @@ acceso directo a `start.bat`.
 
 ### Claude Desktop (MCP por stdio — no necesita token ni servidor)
 
-Editá `%APPDATA%\Claude\claude_desktop_config.json`:
+Editá `%APPDATA%\Claude\claude_desktop_config.json` (reemplazá
+`C:\\ruta\\a\\garmin` por la carpeta donde clonaste el repo):
 
 ```json
 {
   "mcpServers": {
     "garmin": {
-      "command": "C:\\Users\\USUARIO\\Desktop\\garmin\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\Users\\USUARIO\\Desktop\\garmin\\mcp_server.py", "--stdio"]
+      "command": "C:\\ruta\\a\\garmin\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\ruta\\a\\garmin\\mcp_server.py", "--stdio"]
     }
   }
 }
@@ -110,3 +127,18 @@ token. Resumen: `fly launch --no-deploy` → `fly volumes create garmin_data
 sembrar `garmin_tokens/garmin_tokens.json` en `/data/garmin_tokens/` con
 `fly ssh sftp`. El login con MFA se hace local; en la nube
 sólo se refresca el token.
+
+---
+
+## Créditos y aviso
+
+- El acceso a Garmin Connect usa
+  [python-garminconnect](https://github.com/cyberjunky/python-garminconnect)
+  (MIT), de Ron Klinkien.
+- **No es un proyecto oficial de Garmin** ni está afiliado a Garmin. Usa la API
+  no oficial de Garmin Connect, que puede cambiar o limitar el acceso sin
+  aviso. Usalo sólo con tu propia cuenta.
+
+## Licencia
+
+[MIT](LICENSE).
