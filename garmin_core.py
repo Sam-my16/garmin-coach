@@ -59,9 +59,18 @@ def _prompt_mfa() -> str:
     return input("Código MFA de Garmin (Enter si tu cuenta no usa MFA): ").strip()
 
 
+TOKEN_FILE = "garmin_tokens.json"  # formato de garminconnect >= 0.3
+
+
+def _has_token(path: str) -> bool:
+    return (Path(path) / TOKEN_FILE).is_file()
+
+
 def _resume_from_tokens(path: str) -> Garmin:
+    # Sin credenciales a propósito: si el token no sirve, garminconnect falla
+    # en vez de intentar un login con contraseña en un host desatendido.
     client = Garmin()
-    client.login(path)  # garminconnect lee el token vía garth y refresca si hace falta
+    client.login(path)  # carga el token y lo refresca si está por vencer
     return client
 
 
@@ -73,13 +82,14 @@ def _fresh_login(path: str, prompt_mfa: Callable[[], str]) -> Garmin:
             "No hay token guardado y faltan GARMIN_EMAIL / GARMIN_PASSWORD en el "
             "entorno para hacer el login inicial."
         )
-    # garminconnect 0.2.14 no expone prompt_mfa; usamos su cliente garth directo.
-    staging = Garmin(email, password)
-    staging.garth.login(email, password, prompt_mfa=prompt_mfa)
     os.makedirs(path, exist_ok=True)
-    staging.garth.dump(path)
+    client = Garmin(email, password, prompt_mfa=prompt_mfa)
+    # Con tokenstore, garminconnect hace el login (con MFA) y guarda el token.
+    client.login(path)
+    if not _has_token(path):
+        raise GarminAuthError(f"El login terminó pero no se guardó el token en '{path}'.")
     print(f"Token de Garmin guardado en '{path}'.")
-    return _resume_from_tokens(path)
+    return client
 
 
 def get_client(*, force: bool = False, allow_interactive_login: bool = False) -> Garmin:
@@ -94,7 +104,7 @@ def get_client(*, force: bool = False, allow_interactive_login: bool = False) ->
         return _CLIENT
 
     path = tokens_dir()
-    if os.path.isdir(path):
+    if _has_token(path):
         try:
             _CLIENT = _resume_from_tokens(path)
             return _CLIENT

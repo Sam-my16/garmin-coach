@@ -1,6 +1,5 @@
 # Núcleo Garmin
-garminconnect==0.2.14
-garth>=0.4.46
+garminconnect==0.3.2
 
 # LLM (LiteLLM: proveedor/modelo). Subido desde 1.41.0 por el modelo gemini-3.
 litellm>=1.55,<2
