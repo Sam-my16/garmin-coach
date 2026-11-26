@@ -107,6 +107,6 @@ Si más adelante querés que ande sin la PC, están `run.py` (bot + MCP juntos),
 `Dockerfile` y `fly.toml` para deploy en Fly.io con volumen persistente para el
 token. Resumen: `fly launch --no-deploy` → `fly volumes create garmin_data
 --size 1` → `fly secrets set ...` (incluí `MCP_AUTH_TOKEN`) → `fly deploy` →
-sembrar `garmin_tokens/oauth1_token.json` y `oauth2_token.json` en `/data/
-garmin_tokens/` con `fly ssh sftp`. El login con MFA se hace local; en la nube
+sembrar `garmin_tokens/garmin_tokens.json` en `/data/garmin_tokens/` con
+`fly ssh sftp`. El login con MFA se hace local; en la nube
 sólo se refresca el token.
