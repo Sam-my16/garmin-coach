@@ -19,6 +19,9 @@ import asyncio
 import json
 import logging
 import os
+import sys
+import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -39,9 +42,23 @@ import garmin_core
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
+_log_handlers: list[logging.Handler] = [
+    # bot.log en la carpeta del proyecto: con pythonw (autoarranque) no hay consola.
+    RotatingFileHandler(
+        Path(__file__).resolve().parent / "bot.log",
+        maxBytes=1_000_000, backupCount=3, encoding="utf-8",
+    )
+]
+if sys.stderr is not None:
+    _log_handlers.append(logging.StreamHandler())
 logging.basicConfig(
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    level=logging.INFO,
+    handlers=_log_handlers,
 )
+# httpx loguea cada long-poll a Telegram (cada ~10 s): ruido en bot.log.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 log = logging.getLogger("garmin-bot")
 
 MODEL_NAME = os.getenv("MODEL_NAME", "gemini/gemini-3-flash-preview")
@@ -344,5 +361,16 @@ def main() -> None:
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
+def run_forever() -> None:
+    """Corre el bot y lo relanza si se cae (p. ej. sin red al prender la PC)."""
+    while True:
+        try:
+            main()
+            return  # salida normal (Ctrl-C): no relanzar
+        except Exception:  # noqa: BLE001
+            log.exception("el bot se cayó; reintento en 30 s")
+            time.sleep(30)
+
+
 if __name__ == "__main__":
-    main()
+    run_forever()

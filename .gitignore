@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 garmin_tokens/
 /data/
+bot.log*

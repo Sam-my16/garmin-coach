@@ -78,8 +78,20 @@ Doble clic en **`start.bat`** (o `.venv\Scripts\python bot.py`). Mientras esa
 ventana esté abierta, escribile al bot desde el celular: `/hoy`, `/sueno`, o
 texto libre ("¿entreno hoy?"). Cerrá la ventana para apagarlo.
 
-Para que arranque solo al prender la PC: `Win+R` → `shell:startup` → pegá un
-acceso directo a `start.bat`.
+Para que arranque solo (oculto, sin ventana) cada vez que iniciás sesión, corré
+una vez:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install_autostart.ps1
+```
+
+Eso registra la tarea programada `GarminBot`. Si el bot se cae (p. ej. sin red
+al prender la PC) se relanza solo a los 30 s. Los logs quedan en `bot.log`.
+No abras `start.bat` a la vez: dos instancias chocan en Telegram.
+
+- Parar ahora: `Stop-ScheduledTask GarminBot` (y cerrar `pythonw.exe` si sigue)
+- Arrancar ahora: `Start-ScheduledTask GarminBot`
+- Quitar el autoarranque: `Unregister-ScheduledTask GarminBot -Confirm:$false`
 
 ### Claude Desktop (MCP por stdio — no necesita token ni servidor)
 
