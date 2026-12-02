@@ -6,3 +6,4 @@ __pycache__/
 garmin_tokens/
 /data/
 bot.log*
+.claude_bot/

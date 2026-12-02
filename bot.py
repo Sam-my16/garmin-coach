@@ -62,6 +62,8 @@ logging.getLogger("LiteLLM").setLevel(logging.WARNING)
 log = logging.getLogger("garmin-bot")
 
 MODEL_NAME = os.getenv("MODEL_NAME", "gemini/gemini-3-flash-preview")
+# MODEL_NAME=claude-code[/sonnet|opus|haiku] → usa tu cuenta de Claude (sin API key).
+USE_CLAUDE_ACCOUNT = MODEL_NAME == "claude-code" or MODEL_NAME.startswith("claude-code/")
 ALLOWED_IDS = {
     int(x) for x in os.getenv("TELEGRAM_ALLOWED_IDS", "").replace(" ", "").split(",") if x
 }
@@ -268,6 +270,37 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes]) -> str:
     return "Me quedé dando vueltas consultando datos. Probá reformular la pregunta."
 
 
+async def _claude_reply(
+    context: ContextTypes.DEFAULT_TYPE, text: str, images: list[bytes]
+) -> str:
+    """Respuesta con tu cuenta de Claude (ver claude_backend.py).
+
+    La conversación vive en una sesión de Claude Code; cada HISTORY_LIMIT/2
+    intercambios arrancamos una nueva para que no crezca sin límite.
+    """
+    import claude_backend  # sólo se importa en este modo
+
+    data = context.chat_data
+    if data.get("claude_turns", 0) >= HISTORY_LIMIT // 2:
+        data.pop("claude_session", None)
+    if not data.get("claude_session"):
+        data["claude_turns"] = 0
+    reply, session = await claude_backend.reply(
+        text=text,
+        session_id=data.get("claude_session"),
+        model_name=MODEL_NAME,
+        system_prompt=SYSTEM_PROMPT,
+        tool_specs=TOOL_SPECS,
+        run_tool=_run_tool,
+        make_chart=_make_chart,
+        images=images,
+        max_turns=MAX_TOOL_ROUNDS + 1,
+    )
+    data["claude_session"] = session
+    data["claude_turns"] = data.get("claude_turns", 0) + 1
+    return reply
+
+
 # --- Handlers de Telegram ---------------------------------------------------- #
 
 def _authorized(update: Update) -> bool:
@@ -298,6 +331,7 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     context.chat_data["history"] = []
+    context.chat_data.pop("claude_session", None)
     await update.message.reply_text("Listo, arrancamos de cero.")
 
 
@@ -309,7 +343,11 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
     del history[:-HISTORY_LIMIT]
 
     images: list[bytes] = []
-    task = asyncio.ensure_future(asyncio.to_thread(_agent_reply, list(history), images))
+    if USE_CLAUDE_ACCOUNT:
+        coro = _claude_reply(context, text, images)
+    else:
+        coro = asyncio.to_thread(_agent_reply, list(history), images)
+    task = asyncio.ensure_future(coro)
     try:
         while not task.done():
             # Telegram limpia el "escribiendo…" a los ~5s; lo refrescamos.

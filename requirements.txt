@@ -4,6 +4,9 @@ garminconnect==0.3.2
 # LLM (LiteLLM: proveedor/modelo). Subido desde 1.41.0 por el modelo gemini-3.
 litellm>=1.55,<2
 
+# Opcional: usar tu cuenta de Claude (MODEL_NAME=claude-code) en vez de API key
+claude-agent-sdk>=0.2
+
 # Bot de Telegram (+ gráficos PNG)
 python-telegram-bot>=21.0,<22
 matplotlib>=3.8

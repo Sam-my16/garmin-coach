@@ -128,6 +128,23 @@ Reiniciá Claude Desktop. Preguntale "¿cuántos pasos di hoy?" y usa la tool.
 - Cambiar de modelo: `MODEL_NAME` en `.env` (formato LiteLLM `proveedor/modelo`)
   + la API key correspondiente.
 
+### Usar tu cuenta de Claude (sin API key)
+
+Si tenés Claude Pro/Max, el bot puede usar tu suscripción en vez de una API key
+(consume de tus límites de uso de Claude, no se cobra aparte):
+
+1. Instalá Claude Code y hacé login una vez: corré `claude` en una terminal y
+   elegí tu cuenta de Claude (si ya usás Claude Code, ya está).
+2. En `.env`: `MODEL_NAME=claude-code` (o `claude-code/sonnet`,
+   `claude-code/opus`, `claude-code/haiku`). No hace falta `ANTHROPIC_API_KEY`;
+   si está, el bot la ignora en este modo.
+3. Reiniciá el bot.
+
+Va por el [Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/)
+(`claude_backend.py`): el agente sólo tiene las tools de Garmin y `make_chart`;
+las de Claude Code (terminal, archivos, web) quedan deshabilitadas. `/reset`
+arranca una conversación nueva. Es para uso personal con tu propia cuenta.
+
 ---
 
 ## Opcional: correrlo en la nube (PC apagada)
