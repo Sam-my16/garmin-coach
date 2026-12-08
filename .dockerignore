@@ -9,3 +9,5 @@ garmin_tokens/
 data/
 *.md
 .vscode/
+bot_memory.json
+.bot_memory.*

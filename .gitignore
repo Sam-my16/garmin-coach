@@ -7,3 +7,6 @@ garmin_tokens/
 /data/
 bot.log*
 .claude_bot/
+# memoria del bot: planes y datos de salud personales
+bot_memory.json
+.bot_memory.*

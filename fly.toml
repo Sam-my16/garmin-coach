@@ -10,6 +10,7 @@ primary_region = "gru"   # São Paulo; ver `fly platform regions`
   GARMIN_TOKENS_DIR = "/data/garmin_tokens"
   PORT = "8000"
   MODEL_NAME = "gemini/gemini-3-flash-preview"
+  BOT_MEMORY_FILE = "/data/bot_memory.json"   # en el volumen: sobrevive a los deploys
 
 # El MCP escucha acá. El bot de Telegram usa long-polling saliente (no necesita service).
 [http_service]

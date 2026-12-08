@@ -89,6 +89,18 @@ Eso registra la tarea programada `GarminBot`. Si el bot se cae (p. ej. sin red
 al prender la PC) se relanza solo a los 30 s. Los logs quedan en `bot.log`.
 No abras `start.bat` a la vez: dos instancias chocan en Telegram.
 
+#### Memoria
+
+El bot recuerda entre conversaciones tus **planes y objetivos** ("en abril
+corro un 21k"), tu **progreso**, **lesiones** y **preferencias**. Contáselo
+normalmente y lo guarda solo; en cada mensaje lo tiene presente (junto con la
+fecha de hoy, para calcular cuánto falta). Se guarda en `bot_memory.json`
+(o `BOT_MEMORY_FILE`), separado por usuario de Telegram y fuera de git.
+
+- `/memoria` muestra lo que recuerda, numerado.
+- `/olvidar <n>` borra un recuerdo (o pedíselo: "olvidate de lo del 10k").
+- `/reset` borra sólo el hilo de la charla, no la memoria.
+
 - Parar ahora: `Stop-ScheduledTask GarminBot` (y cerrar `pythonw.exe` si sigue)
 - Arrancar ahora: `Start-ScheduledTask GarminBot`
 - Quitar el autoarranque: `Unregister-ScheduledTask GarminBot -Confirm:$false`
@@ -143,7 +155,7 @@ Si tenés Claude Pro/Max, el bot puede usar tu suscripción en vez de una API ke
 Va por el [Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/)
 (`claude_backend.py`): el agente sólo tiene las tools de Garmin y `make_chart`;
 las de Claude Code (terminal, archivos, web) quedan deshabilitadas. `/reset`
-arranca una conversación nueva. Es para uso personal con tu propia cuenta.
+arranca una conversación nueva (la memoria se mantiene). Es para uso personal con tu propia cuenta.
 
 #### Strava (y otros conectores de claude.ai)
 

@@ -21,6 +21,8 @@ import logging
 import os
 import sys
 import time
+from datetime import date
+from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from telegram.ext import (
 
 import charts
 import garmin_core
+import memory
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -175,10 +178,30 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": _DAY_PARAM},
         },
     },
+    *memory.TOOL_SPECS,
 ]
 
+_WEEKDAYS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 
-def _run_tool(name: str, args: dict[str, Any]) -> dict:
+
+def _system_prompt(user_id: int) -> str:
+    """SYSTEM_PROMPT + fecha de hoy + memoria de largo plazo del atleta."""
+    today = date.today()
+    return (
+        SYSTEM_PROMPT
+        + f" Hoy es {_WEEKDAYS[today.weekday()]} {today.isoformat()}."
+        + memory.system_prompt_section(user_id)
+    )
+
+
+def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> dict:
+    if name in memory.TOOL_NAMES:
+        if user_id is None:
+            return {"error": "memoria no disponible en este contexto"}
+        try:
+            return memory.run_tool(user_id, name, args)
+        except (KeyError, TypeError, ValueError) as exc:
+            return {"error": f"argumentos inválidos para {name}: {exc}"}
     fn = garmin_core.TOOLS.get(name)
     if fn is None:
         return {"error": f"herramienta desconocida: {name}"}
@@ -210,12 +233,12 @@ def _make_chart(args: dict[str, Any], images: list[bytes]) -> dict:
     return {"ok": True, "chart_number": len(images), "note": "el gráfico se le envía al usuario como imagen"}
 
 
-def _agent_reply(history: list[dict[str, Any]], images: list[bytes]) -> str:
+def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: int) -> str:
     """Loop síncrono de function-calling. Se ejecuta en un thread aparte.
 
     Los gráficos que genere el modelo se acumulan en `images` (PNG).
     """
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}, *history]
+    messages = [{"role": "system", "content": _system_prompt(user_id)}, *history]
 
     for _ in range(MAX_TOOL_ROUNDS):
         # Sin `temperature`: Gemini 3 desaconseja < 1.0 (loops / peor razonamiento)
@@ -256,7 +279,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes]) -> str:
             if tc.function.name == "make_chart":
                 result = _make_chart(args, images)
             else:
-                result = _run_tool(tc.function.name, args)
+                result = _run_tool(tc.function.name, args, user_id)
             log.info("tool %s(%s) -> %s", tc.function.name, args, list(result))
             messages.append(
                 {
@@ -271,7 +294,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes]) -> str:
 
 
 async def _claude_reply(
-    context: ContextTypes.DEFAULT_TYPE, text: str, images: list[bytes]
+    context: ContextTypes.DEFAULT_TYPE, text: str, images: list[bytes], user_id: int
 ) -> str:
     """Respuesta con tu cuenta de Claude (ver claude_backend.py).
 
@@ -289,9 +312,9 @@ async def _claude_reply(
         text=text,
         session_id=data.get("claude_session"),
         model_name=MODEL_NAME,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=_system_prompt(user_id),
         tool_specs=TOOL_SPECS,
-        run_tool=_run_tool,
+        run_tool=partial(_run_tool, user_id=user_id),
         make_chart=_make_chart,
         images=images,
         max_turns=MAX_TOOL_ROUNDS + 1,
@@ -323,7 +346,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Escribime lo que quieras, o usá /hoy, /ayer, /sueno, /actividades.\n"
         "También puedo analizar un entrenamiento por fecha y mandarte gráficos "
         "(p. ej. «compará en un gráfico el ritmo de los 4×1 km del 18/11 y el 25/11»).\n"
-        "/reset borra el hilo de conversación."
+        "Me acuerdo de tus planes, objetivos, lesiones y progreso entre charlas: "
+        "contámelos y los guardo. /memoria muestra lo que recuerdo y "
+        "/olvidar <n> borra un recuerdo.\n"
+        "/reset borra el hilo de conversación (no la memoria)."
     )
 
 
@@ -332,7 +358,40 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     context.chat_data["history"] = []
     context.chat_data.pop("claude_session", None)
-    await update.message.reply_text("Listo, arrancamos de cero.")
+    await update.message.reply_text(
+        "Listo, arrancamos de cero la conversación. Tu memoria (planes, progreso) "
+        "sigue guardada: /memoria para verla."
+    )
+
+
+async def cmd_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    text = memory.render(update.effective_user.id)
+    if not text:
+        await update.message.reply_text(
+            "Todavía no tengo nada guardado. Contame tus planes u objetivos "
+            "(p. ej. «en abril corro un 21k, quiero bajar de 1h45»)."
+        )
+        return
+    text = "Lo que recuerdo de vos:\n\n" + text + "\n\nPara borrar uno: /olvidar <n>"
+    for i in range(0, len(text), TELEGRAM_TEXT_LIMIT):
+        await update.message.reply_text(text[i : i + TELEGRAM_TEXT_LIMIT])
+
+
+async def cmd_olvidar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    try:
+        entry_id = int(context.args[0])
+    except (IndexError, ValueError):
+        await update.message.reply_text("Uso: /olvidar <n>  (el número sale en /memoria)")
+        return
+    result = memory.forget(update.effective_user.id, entry_id)
+    if "error" in result:
+        await update.message.reply_text(result["error"])
+    else:
+        await update.message.reply_text(f"Olvidado: {result['forgotten']['text']}")
 
 
 async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
@@ -343,10 +402,11 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
     del history[:-HISTORY_LIMIT]
 
     images: list[bytes] = []
+    user_id = update.effective_user.id
     if USE_CLAUDE_ACCOUNT:
-        coro = _claude_reply(context, text, images)
+        coro = _claude_reply(context, text, images, user_id)
     else:
-        coro = asyncio.to_thread(_agent_reply, list(history), images)
+        coro = asyncio.to_thread(_agent_reply, list(history), images, user_id)
     task = asyncio.ensure_future(coro)
     try:
         while not task.done():
@@ -389,6 +449,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("reset", cmd_reset))
+    app.add_handler(CommandHandler("memoria", cmd_memoria))
+    app.add_handler(CommandHandler("olvidar", cmd_olvidar))
     app.add_handler(CommandHandler("hoy", _quick("¿Cómo vengo hoy? Dame el resumen y un consejo.")))
     app.add_handler(CommandHandler("ayer", _quick("¿Cómo me fue ayer? Resumen y análisis.")))
     app.add_handler(CommandHandler("sueno", _quick("¿Cómo dormí anoche? Analizá el sueño.")))
