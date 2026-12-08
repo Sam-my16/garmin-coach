@@ -145,6 +145,19 @@ Va por el [Claude Agent SDK](https://pypi.org/project/claude-agent-sdk/)
 las de Claude Code (terminal, archivos, web) quedan deshabilitadas. `/reset`
 arranca una conversación nueva. Es para uso personal con tu propia cuenta.
 
+#### Strava (y otros conectores de claude.ai)
+
+En este modo el bot también puede leer tu Strava si lo tenés conectado en
+claude.ai (Configuración → Conectores → Strava). No hace falta ninguna key:
+usa el conector de tu cuenta, de sólo lectura. Podés preguntarle por
+actividades, segmentos, mejores marcas, equipo o clubes de Strava.
+
+`CLAUDE_CONNECTORS` en `.env` elige qué conectores ve el bot (default:
+`Strava`; varios separados por coma, con el nombre tal como aparece en
+claude.ai). Los demás conectores de tu cuenta (Gmail, Drive, ...) quedan
+ocultos para el bot sin tocar tu configuración de Claude Code. Con Gemini u
+otro `MODEL_NAME` vía LiteLLM, Strava no está disponible.
+
 ---
 
 ## Opcional: correrlo en la nube (PC apagada)
