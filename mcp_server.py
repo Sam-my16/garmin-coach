@@ -68,6 +68,16 @@ def activity_detail(day: str | None = None, sport: str | None = None) -> dict:
 
 
 @mcp.tool()
+def planned_workouts(start: str | None = None, days: int = 7) -> dict:
+    """Entrenamientos planificados en el calendario de Garmin (los del entrenador,
+    sincronizados desde TrainingPeaks), con sus pasos.
+
+    `start`: 'YYYY-MM-DD' o 'today'. `days`: cuántos días desde start (1-31).
+    """
+    return garmin_core.planned_workouts(start, days)
+
+
+@mcp.tool()
 def body_battery(day: str | None = None) -> dict:
     """Curva de Body Battery del día (carga, descarga, máximo, mínimo, actual)."""
     return garmin_core.body_battery(day)

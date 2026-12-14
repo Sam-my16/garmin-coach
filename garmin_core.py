@@ -384,6 +384,155 @@ def activity_detail(
     return {"date": d, "count": len(out), "activities": out}
 
 
+def _fmt_secs(secs: float) -> str:
+    secs = int(round(secs))
+    if secs >= 3600:
+        return f"{secs // 3600}h{secs % 3600 // 60:02d}'"
+    if secs % 60 == 0:
+        return f"{secs // 60}'"
+    if secs < 60:
+        return f"{secs}''"
+    return f"{secs // 60}'{secs % 60:02d}''"
+
+
+def _fmt_speed_as_pace(mps: Any) -> Optional[str]:
+    if not isinstance(mps, (int, float)) or mps <= 0:
+        return None
+    s_km = 1000 / mps
+    return f"{int(s_km // 60)}:{int(round(s_km % 60)) % 60:02d}"
+
+
+def _step_target(s: dict) -> Optional[str]:
+    key = _dig(s, "targetType", "workoutTargetTypeKey")
+    lo, hi, zone = s.get("targetValueOne"), s.get("targetValueTwo"), s.get("zoneNumber")
+    if not key or key == "no.target":
+        return None
+    if key == "pace.zone":
+        # Garmin guarda velocidades (m/s): la más alta es el ritmo más rápido.
+        a, b = _fmt_speed_as_pace(hi), _fmt_speed_as_pace(lo)
+        if a and b:
+            return f"ritmo {a}-{b}/km" if a != b else f"ritmo {a}/km"
+    if key == "speed.zone" and isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+        return f"velocidad {lo * 3.6:.1f}-{hi * 3.6:.1f} km/h"
+    label = {"heart.rate.zone": "FC", "power.zone": "potencia", "cadence": "cadencia"}.get(key, key)
+    unit = {"heart.rate.zone": " lpm", "power.zone": " W", "cadence": " ppm"}.get(key, "")
+    if zone and not (lo or hi):
+        return f"{label} zona {zone}"
+    if lo is not None and hi is not None:
+        return f"{label} {lo:g}-{hi:g}{unit}"
+    return label
+
+
+def _step_text(s: dict) -> str:
+    kind = _dig(s, "stepType", "stepTypeKey") or "paso"
+    kind = {"warmup": "calentamiento", "cooldown": "vuelta a la calma", "interval": "trabajo",
+            "recovery": "recuperación", "rest": "pausa", "other": "otro"}.get(kind, kind)
+    cond = _dig(s, "endCondition", "conditionTypeKey")
+    val = s.get("endConditionValue")
+    if cond == "distance" and isinstance(val, (int, float)):
+        amount = f"{val / 1000:g} km" if val >= 1000 else f"{val:g} m"
+    elif cond == "time" and isinstance(val, (int, float)):
+        amount = _fmt_secs(val)
+    elif cond == "lap.button":
+        amount = "hasta apretar vuelta"
+    elif cond == "heart.rate" and val is not None:
+        amount = f"hasta FC {val:g} lpm"
+    else:
+        amount = cond or ""
+    parts = [kind, amount]
+    target = _step_target(s)
+    if target:
+        parts.append(target)
+    if s.get("description"):
+        parts.append(f"({s['description'].strip()})")
+    return " · ".join(p for p in parts if p)
+
+
+def _steps(steps: list[dict], out: list[str], indent: str = "") -> None:
+    for s in sorted(steps, key=lambda x: x.get("stepOrder") or 0):
+        if s.get("type") == "RepeatGroupDTO" or s.get("workoutSteps"):
+            n = s.get("numberOfIterations") or 1
+            if n == 1:
+                _steps(s.get("workoutSteps") or [], out, indent)
+            else:
+                out.append(f"{indent}{n} veces:")
+                _steps(s.get("workoutSteps") or [], out, indent + "  ")
+        else:
+            out.append(indent + _step_text(s))
+
+
+def planned_workouts(
+    start: Optional[str | int] = None,
+    days: int = 7,
+    *,
+    client: Optional[Garmin] = None,
+) -> dict:
+    """Entrenamientos agendados en el calendario de Garmin (p. ej. los que el
+    entrenador programa en TrainingPeaks y se sincronizan), con sus pasos."""
+    client = client or get_client()
+    first = date.fromisoformat(_cdate(start))
+    days = max(1, min(int(days), 31))
+    last = first + timedelta(days=days - 1)
+
+    items: list[dict] = []
+    done: list[dict] = []
+    y, m = first.year, first.month
+    while (y, m) <= (last.year, last.month):
+        cal = _call(client, "get_scheduled_workouts", y, m) or {}
+        for i in cal.get("calendarItems") or []:
+            if not first.isoformat() <= (i.get("date") or "") <= last.isoformat():
+                continue
+            if i.get("itemType") == "workout":
+                items.append(i)
+            elif i.get("itemType") == "activity":
+                # En el calendario la distancia viene en cm y la duración en ms.
+                done.append({
+                    "date": i.get("date"),
+                    "title": i.get("title"),
+                    "distance_km": _round((i.get("distance") or 0) / 100_000, 2),
+                    "duration_min": _round((i.get("duration") or 0) / 60_000, 0),
+                })
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+    out = []
+    for i in sorted(items, key=lambda x: x.get("date") or ""):
+        entry: dict[str, Any] = {
+            "date": i.get("date"),
+            "title": i.get("title"),
+            "sport": i.get("sportTypeKey"),
+        }
+        try:
+            w = client.get_workout_by_id(i["workoutId"]) or {}
+        except Exception:  # noqa: BLE001 - sin detalle igual sirve el título
+            w = {}
+        if w:
+            entry["source"] = w.get("workoutProvider")
+            if w.get("description"):
+                entry["coach_notes"] = w["description"].strip()
+            if w.get("estimatedDistanceInMeters"):
+                entry["est_distance_km"] = _round(w["estimatedDistanceInMeters"] / 1000)
+            if w.get("estimatedDurationInSecs"):
+                entry["est_duration_min"] = _round(w["estimatedDurationInSecs"] / 60, 0)
+            lines: list[str] = []
+            for seg in w.get("workoutSegments") or []:
+                _steps(seg.get("workoutSteps") or [], lines)
+            entry["steps"] = lines
+        out.append(entry)
+    return {
+        "from": first.isoformat(),
+        "to": last.isoformat(),
+        "count": len(out),
+        "workouts": out,
+        "completed_activities": sorted(done, key=lambda x: x["date"] or ""),
+        "note": (
+            "Al completar una sesión del entrenador, el agendado desaparece del "
+            "calendario y queda la actividad hecha (a menudo con el título de la "
+            "sesión, p. ej. '... - 6 x 600mts'): un día pasado con actividad no es "
+            "descanso. Un día sin sesión agendada ni actividad = descanso o libre."
+        ),
+    }
+
+
 def body_battery(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
     """Curva de Body Battery del día."""
     client = client or get_client()
@@ -441,6 +590,7 @@ TOOLS: dict[str, Callable[..., dict]] = {
     "sleep": sleep,
     "activities": activities,
     "activity_detail": activity_detail,
+    "planned_workouts": planned_workouts,
     "body_battery": body_battery,
     "stress": stress,
     "hrv": hrv,

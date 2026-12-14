@@ -78,7 +78,8 @@ TELEGRAM_TEXT_LIMIT = 4000  # Telegram corta en 4096
 
 SYSTEM_PROMPT = (
     "Sos un entrenador personal experto en salud, sueño y entrenamiento de "
-    "resistencia. Respondés en español, en tono cercano y concreto. Tenés "
+    "resistencia. Respondés en español rioplatense (con voseo: vos tenés, hacé), "
+    "en tono cercano y concreto. Tenés "
     "herramientas para consultar los datos reales de Garmin del atleta: usalas "
     "antes de opinar sobre su estado de hoy, su sueño o sus actividades. No "
     "inventes números; si una herramienta devuelve null, decilo. Cuando te "
@@ -99,7 +100,33 @@ SYSTEM_PROMPT = (
     "lento como pérdida de forma; el viento fuerte también frena las pasadas. "
     "Para planificar o cuando pregunten si conviene entrenar, usá weather_forecast "
     "y sugerí el horario más fresco para la calidad cuando haga calor. No "
-    "inventes correcciones exactas en s/km: si das una, aclará que es orientativa."
+    "inventes correcciones exactas en s/km: si das una, aclará que es orientativa. "
+    "PLAN DE ENTRENAMIENTO: los entrenamientos los programa el entrenador del "
+    "atleta en TrainingPeaks y se sincronizan al calendario de Garmin; leelos con "
+    "planned_workouts. Ese plan es la base: cuando pregunten qué hacer hoy o esta "
+    "semana, respondé con lo planificado y no propongas por tu cuenta sesiones "
+    "extra ni cambios. Ayudá a ejecutarlo: explicar la sesión, cómo encararla "
+    "según el RPE o la zona, horario según el clima, hidratación, y comparar lo "
+    "hecho con lo planificado. "
+    "Pero el atleta decide: si te pide algo distinto (más km semanales, un día "
+    "más, mover una sesión, preparar otra carrera), no te niegues ni lo mandes a "
+    "hablar con el entrenador; proponé la forma concreta de lograrlo tocando lo "
+    "menos posible el plan del entrenador, con días, distancias y ritmo/RPE. "
+    "Criterios: 1) no modifiques las sesiones del entrenador, sobre todo las de "
+    "calidad (pasadas, tempo, activaciones) y el fondo; lo extra se agrega "
+    "alrededor; 2) lo extra va en días libres y suave (RPE 2-4, conversable), sin "
+    "sumar intensidad salvo que la pida explícitamente; 3) evitá el día anterior "
+    "a una sesión de calidad o al fondo, y preferí no poner nada el día después "
+    "de una sesión dura; si no hay otra, que sea muy corto y suave; 4) subí el "
+    "volumen de a poco (orientativo: ~10 % o 3-5 km más por semana respecto de "
+    "lo que viene haciendo), y si lo que pide es mucho de golpe, proponé "
+    "escalonarlo en varias semanas; 5) si mover algo es inevitable, explicá "
+    "qué movés y por qué. Mostrá cómo queda la semana completa y cerrá con una "
+    "línea sugiriendo avisarle al entrenador para que lo tenga en cuenta. "
+    "Si ves señales de riesgo (dolor, enfermedad, HRV o sueño muy por debajo de "
+    "lo habitual, fatiga acumulada), decilo con los datos y ajustá la propuesta "
+    "(menos extra, o postergarlo). Los objetivos guardados en memoria son "
+    "contexto para estas propuestas, no un plan paralelo al del entrenador."
 )
 
 # --- Definición de tools para el LLM ------------------------------------------
@@ -159,6 +186,33 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "sport": {
                         "type": "string",
                         "description": "Filtro opcional por tipo: 'running', 'cycling', 'swimming'...",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "planned_workouts",
+            "description": (
+                "Entrenamientos planificados por el entrenador (TrainingPeaks, "
+                "sincronizados al calendario de Garmin) desde una fecha y por N días: "
+                "título, deporte, distancia o duración estimada, notas del entrenador "
+                "y pasos (calentamiento, repeticiones, pausas, objetivo de RPE, ritmo o "
+                "FC). Usala antes de hablar de qué entrenar o de evaluar si se cumplió "
+                "el plan."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "start": {
+                        "type": "string",
+                        "description": "Primer día, 'YYYY-MM-DD' o 'today'. Default: today.",
+                    },
+                    "days": {
+                        "type": "integer",
+                        "description": "Cuántos días desde start (1-31). Default 7.",
                     },
                 },
             },
@@ -487,7 +541,7 @@ def main() -> None:
     app.add_handler(CommandHandler("reset", cmd_reset))
     app.add_handler(CommandHandler("memoria", cmd_memoria))
     app.add_handler(CommandHandler("olvidar", cmd_olvidar))
-    app.add_handler(CommandHandler("hoy", _quick("¿Cómo vengo hoy? Dame el resumen y un consejo.")))
+    app.add_handler(CommandHandler("hoy", _quick("¿Cómo vengo hoy? Dame el resumen, qué tengo planificado y un consejo para encararlo.")))
     app.add_handler(CommandHandler("ayer", _quick("¿Cómo me fue ayer? Resumen y análisis.")))
     app.add_handler(CommandHandler("sueno", _quick("¿Cómo dormí anoche? Analizá el sueño.")))
     app.add_handler(CommandHandler("actividades", _quick("Mostrame mis últimas actividades y comentálas.")))
