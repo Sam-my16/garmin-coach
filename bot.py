@@ -309,6 +309,7 @@ async def _claude_reply(
     if not data.get("claude_session"):
         data["claude_turns"] = 0
     reply, session = await claude_backend.reply(
+        chat_key=user_id,
         text=text,
         session_id=data.get("claude_session"),
         model_name=MODEL_NAME,
@@ -403,6 +404,7 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
 
     images: list[bytes] = []
     user_id = update.effective_user.id
+    t0 = time.monotonic()
     if USE_CLAUDE_ACCOUNT:
         coro = _claude_reply(context, text, images, user_id)
     else:
@@ -412,10 +414,11 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
         while not task.done():
             # Telegram limpia el "escribiendo…" a los ~5s; lo refrescamos.
             await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
-            await asyncio.sleep(4.0)
+            # Esperamos hasta 4 s, pero despertamos apenas está la respuesta.
+            await asyncio.wait({task}, timeout=4.0)
         reply = task.result()
     except Exception as exc:  # noqa: BLE001 - queremos avisar cualquier fallo
-        log.exception("fallo generando respuesta")
+        log.exception("fallo generando respuesta (tras %.1f s)", time.monotonic() - t0)
         await update.message.reply_text(f"Se me rompió algo: {exc}")
         return
 
@@ -426,6 +429,10 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
     reply = reply.replace("**", "")  # sin parse_mode, Telegram mostraría los asteriscos
     for i in range(0, len(reply), TELEGRAM_TEXT_LIMIT):
         await update.message.reply_text(reply[i : i + TELEGRAM_TEXT_LIMIT])
+    log.info(
+        "respondido en %.1f s (%d caracteres, %d gráficos)",
+        time.monotonic() - t0, len(reply), len(images),
+    )
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -445,7 +452,15 @@ def main() -> None:
     if not ALLOWED_IDS:
         log.warning("TELEGRAM_ALLOWED_IDS vacío: el bot responde a CUALQUIERA.")
 
-    app = Application.builder().token(token).build()
+    builder = Application.builder().token(token)
+    if USE_CLAUDE_ACCOUNT:
+        import claude_backend
+
+        async def _close_claude(_app: Application) -> None:
+            await claude_backend.close_all()
+
+        builder = builder.post_shutdown(_close_claude)
+    app = builder.build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("reset", cmd_reset))
