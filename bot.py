@@ -42,6 +42,7 @@ from telegram.ext import (
 import charts
 import garmin_core
 import memory
+import weather
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -89,7 +90,16 @@ SYSTEM_PROMPT = (
     "y_format='pace'); el gráfico le llega al usuario como imagen, así que en "
     "el texto comentá lo que muestra sin repetir todos los números. Para "
     "identificar repeticiones, agrupá vueltas de distancia parecida (p. ej. "
-    "las de ~120 m o las de 1000 m) y numeralas en orden."
+    "las de ~120 m o las de 1000 m) y numeralas en orden. "
+    "Clima: activity_detail trae el clima que registró Garmin en cada actividad "
+    "(temperatura, sensación, punto de rocío, humedad, viento). Tenelo en cuenta "
+    "al evaluar una sesión: con calor o punto de rocío alto (desde ~16-18 °C se "
+    "nota, sobre ~20 °C mucho) el mismo esfuerzo da un ritmo más lento y una FC "
+    "más alta, así que juzgá la sesión por esfuerzo y FC y no tomes ese ritmo más "
+    "lento como pérdida de forma; el viento fuerte también frena las pasadas. "
+    "Para planificar o cuando pregunten si conviene entrenar, usá weather_forecast "
+    "y sugerí el horario más fresco para la calidad cuando haga calor. No "
+    "inventes correcciones exactas en s/km: si das una, aclará que es orientativa."
 )
 
 # --- Definición de tools para el LLM ------------------------------------------
@@ -139,7 +149,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "Actividades de una fecha con métricas completas (potencia, dinámica de "
                 "carrera, training effect, carga, minutos por zona de FC) y todas sus "
                 "vueltas: distancia, tiempo, ritmo (pace y pace_s_per_km), FC, potencia, "
-                "cadencia y desnivel. Usala para analizar o comparar entrenamientos."
+                "cadencia y desnivel, y el clima registrado (weather). Usala para "
+                "analizar o comparar entrenamientos."
             ),
             "parameters": {
                 "type": "object",
@@ -178,6 +189,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": _DAY_PARAM},
         },
     },
+    weather.TOOL_SPEC,
     *memory.TOOL_SPECS,
 ]
 
@@ -201,6 +213,15 @@ def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> di
         try:
             return memory.run_tool(user_id, name, args)
         except (KeyError, TypeError, ValueError) as exc:
+            return {"error": f"argumentos inválidos para {name}: {exc}"}
+    if name == "weather_forecast":
+        try:
+            return weather.forecast(**args)
+        except weather.WeatherError as exc:
+            return {"error": f"clima: {exc}"}
+        except garmin_core.GarminAuthError as exc:
+            return {"error": f"clima: no pude leer tu ubicación de Garmin ({exc})"}
+        except TypeError as exc:
             return {"error": f"argumentos inválidos para {name}: {exc}"}
     fn = garmin_core.TOOLS.get(name)
     if fn is None:

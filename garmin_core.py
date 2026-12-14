@@ -296,6 +296,33 @@ def _lap(i: int, lap: dict) -> dict:
     }
 
 
+def _activity_weather(client: Garmin, activity_id: Any) -> Optional[dict]:
+    """Clima que Garmin registró para la actividad (viene en °F y mph)."""
+    try:
+        w = client.get_activity_weather(activity_id) or {}
+    except Exception:  # noqa: BLE001 - el clima es opcional
+        return None
+
+    def c(f: Any) -> Any:
+        return round((f - 32) * 5 / 9, 1) if isinstance(f, (int, float)) else None
+
+    def kmh(mph: Any) -> Any:
+        return round(mph * 1.609, 1) if isinstance(mph, (int, float)) else None
+
+    if w.get("temp") is None:
+        return None
+    return {
+        "temp_c": c(w.get("temp")),
+        "feels_like_c": c(w.get("apparentTemp")),
+        "dew_point_c": c(w.get("dewPoint")),
+        "humidity_pct": w.get("relativeHumidity"),
+        "wind_kmh": kmh(w.get("windSpeed")),
+        "gusts_kmh": kmh(w.get("windGust")),
+        "wind_from": w.get("windDirectionCompassPoint"),
+        "sky": _dig(w, "weatherTypeDTO", "desc"),
+    }
+
+
 def activity_detail(
     day: Optional[str | int] = None,
     sport: Optional[str] = None,
@@ -351,6 +378,7 @@ def activity_detail(
                 f"z{z}": _round((a.get(f"hrTimeInZone_{z}") or 0) / 60)
                 for z in range(1, 6)
             },
+            "weather": _activity_weather(client, aid),
             "laps": [_lap(i, lap) for i, lap in enumerate(laps, 1)],
         })
     return {"date": d, "count": len(out), "activities": out}
