@@ -33,6 +33,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKClient,
     ResultMessage,
+    StreamEvent,
     TextBlock,
     create_sdk_mcp_server,
     tool,
@@ -61,7 +62,8 @@ CONNECTORS_PROMPT = (
 _hidden: set[str] | None = None
 HIDDEN_FILE = WORKDIR / "hidden_connectors.json"
 # Minutos sin mensajes tras los que se cierra el Claude Code abierto de un chat.
-IDLE_TIMEOUT = int(os.getenv("CLAUDE_IDLE_MINUTES", "30")) * 60
+# Un día: así cualquier mensaje lo encuentra abierto (`warm` lo reabre si hace falta).
+IDLE_TIMEOUT = int(os.getenv("CLAUDE_IDLE_MINUTES", "1440")) * 60
 
 
 def _connector_name(name: str) -> str:
@@ -151,6 +153,9 @@ def _build_server(tool_specs: list[dict[str, Any]], ctx: dict[str, Any]):
     return create_sdk_mcp_server(SERVER, tools=tools), names
 
 
+WARM = object()  # pedido de abrir Claude Code sin mandar ningún mensaje
+
+
 class _Chat:
     """Un proceso de Claude Code abierto para un chat, reutilizado entre mensajes.
 
@@ -175,6 +180,7 @@ class _Chat:
         self.system_prompt = system_prompt  # sin CONNECTORS_PROMPT, para comparar
         self.session_id = session_id
         self.ctx: dict[str, Any] = {}
+        self.busy = False  # respondiendo un mensaje
         self._tool_specs = tool_specs
         self._max_turns = max_turns
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -205,7 +211,15 @@ class _Chat:
     async def ask(self, text: str, ctx: dict[str, Any]) -> tuple[list[str], str | None, str | None]:
         fut = asyncio.get_running_loop().create_future()
         self._queue.put_nowait((text, ctx, fut))
-        return await fut
+        self.busy = True
+        try:
+            return await fut
+        finally:
+            self.busy = False
+
+    def warm(self) -> None:
+        """Abre Claude Code ya, sin esperar al primer mensaje."""
+        self._queue.put_nowait(WARM)
 
     def _options(self) -> ClaudeAgentOptions:
         server, allowed = _build_server(self._tool_specs, self.ctx)
@@ -222,6 +236,7 @@ class _Chat:
             disallowed_tools=sorted(_tool_prefix(n) for n in _hidden or ()),
             setting_sources=[],  # no cargar CLAUDE.md, hooks ni settings del usuario
             max_turns=self._max_turns,
+            include_partial_messages=True,  # texto a medida que se escribe
             resume=self.session_id,
             cwd=str(WORKDIR),
         )
@@ -261,6 +276,12 @@ class _Chat:
                     return
                 if item is None:
                     return
+                if item is WARM:
+                    if client is None:
+                        t0 = time.monotonic()
+                        client = await self._connect()
+                        log.info("Claude Code abierto de antemano en %.1f s", time.monotonic() - t0)
+                    continue
                 text, ctx, pending = item
                 self.ctx.update(ctx, tool_calls=0)
                 t0 = time.monotonic()
@@ -268,7 +289,21 @@ class _Chat:
                 if client is None:
                     client = await self._connect()
                 t1 = time.monotonic()
-                result = await _ask(client, text, self.session_id)
+                try:
+                    result = await _ask(client, text, self.session_id, self.ctx.get("on_text"), self.ctx.get("on_status"))
+                except Exception:  # noqa: BLE001
+                    # Un proceso abierto hace horas pudo morir (p. ej. la PC se
+                    # suspendió): reabrimos una vez, si todavía no hizo nada.
+                    if not reused or self.ctx["tool_calls"]:
+                        raise
+                    log.warning("el Claude Code abierto no respondió; lo reabro", exc_info=True)
+                    old, client = client, None
+                    try:
+                        await old.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    client = await self._connect()
+                    result = await _ask(client, text, self.session_id, self.ctx.get("on_text"), self.ctx.get("on_status"))
                 self.session_id = result[1]
                 log.info(
                     "claude: %.1f s (abrir Claude Code %s, modelo+tools %.1f s, %d tools)",
@@ -293,7 +328,7 @@ class _Chat:
                 del _chats[self.key]
             while not self._queue.empty():
                 item = self._queue.get_nowait()
-                if item is not None and not item[2].done():
+                if isinstance(item, tuple) and not item[2].done():
                     item[2].set_exception(RuntimeError("se cerró la sesión de Claude Code"))
             if client is not None:
                 try:
@@ -315,6 +350,55 @@ async def close_all(timeout: float = 10.0) -> None:
     await asyncio.gather(*(c.wait_closed(timeout) for c in chats))
 
 
+def _get_chat(
+    chat_key: Any,
+    *,
+    session_id: str | None,
+    model_name: str,
+    system_prompt: str,
+    tool_specs: list[dict[str, Any]],
+    max_turns: int,
+) -> tuple[_Chat, bool]:
+    """El Claude Code abierto del chat si todavía sirve; si no, uno nuevo (True)."""
+    global _hidden
+    # Con ANTHROPIC_API_KEY presente, Claude Code la usaría y cobraría por API.
+    os.environ.pop("ANTHROPIC_API_KEY", None)
+    WORKDIR.mkdir(exist_ok=True)
+    if _hidden is None:
+        _hidden = _load_hidden()
+    chat = _chats.get(chat_key)
+    if chat is not None:
+        if chat.matches(
+            model_name=model_name, system_prompt=system_prompt, session_id=session_id
+        ):
+            return chat, False
+        chat.close()
+    chat = _chats[chat_key] = _Chat(
+        key=chat_key,
+        model_name=model_name,
+        system_prompt=system_prompt,
+        session_id=session_id,
+        tool_specs=tool_specs,
+        max_turns=max_turns,
+    )
+    return chat, True
+
+
+def is_busy(chat_key: Any) -> bool:
+    chat = _chats.get(chat_key)
+    return chat is not None and chat.busy
+
+
+def warm(chat_key: Any, **kwargs: Any) -> None:
+    """Deja Claude Code abierto y listo para el próximo mensaje (mismos
+    argumentos que `_get_chat`). Si ya hay uno que sirve, no hace nada."""
+    if is_busy(chat_key):
+        return
+    chat, new = _get_chat(chat_key, **kwargs)
+    if new:
+        chat.warm()
+
+
 async def reply(
     *,
     chat_key: Any,
@@ -327,6 +411,8 @@ async def reply(
     make_chart: Callable[[dict[str, Any], list[bytes]], dict],
     images: list[bytes],
     max_turns: int,
+    on_text: Callable[[str], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> tuple[str, str | None]:
     """Responde `text` continuando la sesión `session_id` (None = conversación nueva).
 
@@ -334,32 +420,24 @@ async def reply(
     misma sesión con el mismo modelo y system prompt (que cambia con el día o
     cuando cambia la memoria); si no, lo cierra y abre otro retomando la sesión.
 
+    `on_text` recibe el texto acumulado cada vez que el modelo escribe un poco más, y
+    `on_status` el nombre de cada herramienta que usa (o "thinking" cuando piensa).
+
     Devuelve (respuesta, id de sesión para el próximo mensaje).
     """
-    global _hidden
-    # Con ANTHROPIC_API_KEY presente, Claude Code la usaría y cobraría por API.
-    os.environ.pop("ANTHROPIC_API_KEY", None)
-    WORKDIR.mkdir(exist_ok=True)
-    if _hidden is None:
-        _hidden = _load_hidden()
-
-    chat = _chats.get(chat_key)
-    if chat is None or not chat.matches(
-        model_name=model_name, system_prompt=system_prompt, session_id=session_id
-    ):
-        if chat is not None:
-            chat.close()
-        chat = _chats[chat_key] = _Chat(
-            key=chat_key,
-            model_name=model_name,
-            system_prompt=system_prompt,
-            session_id=session_id,
-            tool_specs=tool_specs,
-            max_turns=max_turns,
-        )
+    chat, _ = _get_chat(
+        chat_key,
+        session_id=session_id,
+        model_name=model_name,
+        system_prompt=system_prompt,
+        tool_specs=tool_specs,
+        max_turns=max_turns,
+    )
 
     texts, new_session, result_error = await chat.ask(
-        text, {"run_tool": run_tool, "make_chart": make_chart, "images": images}
+        text,
+        {"run_tool": run_tool, "make_chart": make_chart, "images": images,
+         "on_text": on_text, "on_status": on_status},
     )
     if result_error:
         if "max_turns" in result_error:
@@ -369,14 +447,33 @@ async def reply(
 
 
 async def _ask(
-    client: ClaudeSDKClient, text: str, session_id: str | None
+    client: ClaudeSDKClient,
+    text: str,
+    session_id: str | None,
+    on_text: Callable[[str], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> tuple[list[str], str | None, str | None]:
     texts: list[str] = []
     new_session = session_id
     result_error: str | None = None
+    partial = ""
     await client.query(text)
     async for msg in client.receive_response():
-        if isinstance(msg, AssistantMessage):
+        if isinstance(msg, StreamEvent):
+            if on_text is None or msg.parent_tool_use_id:
+                continue
+            block = msg.event.get("content_block") or {}
+            if on_status and block.get("type") == "tool_use":
+                on_status((block.get("name") or "").rsplit("__", 1)[-1])
+            elif on_status and block.get("type") == "thinking":
+                on_status("thinking")
+            delta = msg.event.get("delta") or {}
+            if msg.event.get("type") == "message_start":
+                partial = ""  # cada ronda de herramientas empieza un mensaje nuevo
+            elif delta.get("type") == "text_delta":
+                partial += delta.get("text") or ""
+                on_text(partial)
+        elif isinstance(msg, AssistantMessage):
             texts.extend(b.text for b in msg.content if isinstance(b, TextBlock))
         elif isinstance(msg, ResultMessage):
             new_session = msg.session_id

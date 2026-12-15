@@ -32,6 +32,7 @@ from dotenv import load_dotenv
 from litellm import completion
 from telegram import Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -78,6 +79,8 @@ MAX_TOOL_ROUNDS = 6  # p. ej. detalle de 2 fechas + 1-2 gráficos
 HISTORY_LIMIT = 20  # mensajes por chat que se recuerdan
 MAX_CHARTS = 4  # por respuesta
 TELEGRAM_TEXT_LIMIT = 4000  # Telegram corta en 4096
+LIVE_INTERVAL = 1.5  # segundos entre ediciones del mensaje mientras se escribe
+LIVE_MIN_CHARS = 40  # no mostrar el avance con apenas un par de palabras
 
 SYSTEM_PROMPT = (
     "Sos un entrenador personal experto en salud, sueño y entrenamiento de "
@@ -87,7 +90,10 @@ SYSTEM_PROMPT = (
     "antes de opinar sobre su estado de hoy, su sueño o sus actividades. No "
     "inventes números; si una herramienta devuelve null, decilo. Cuando te "
     "pidan un consejo, basate en los datos que traés y sé breve (máximo ~5 "
-    "oraciones salvo que pidan detalle). Para analizar un entrenamiento puntual "
+    "oraciones salvo que pidan detalle). Te escribe varias veces por día: "
+    "respondé lo que pregunta. El resumen del día (sueño, HRV, carga) va sólo si "
+    "lo pide; si un dato de esos cambia tu respuesta, mencioná ese dato y nada más. "
+    "Para analizar un entrenamiento puntual "
     "(vueltas, repeticiones, potencia, zonas) usá activity_detail con la fecha. "
     "Si piden un gráfico o una comparación visual, usá make_chart con los "
     "valores tal como vienen de las herramientas (para ritmo, pace_s_per_km y "
@@ -428,8 +434,38 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: in
     return "Me quedé dando vueltas consultando datos. Probá reformular la pregunta."
 
 
+def _claude_kwargs(data: dict[str, Any], user_id: int) -> dict[str, Any]:
+    """Lo que define qué Claude Code abierto sirve para este chat."""
+    if data.get("claude_turns", 0) >= HISTORY_LIMIT // 2:
+        data.pop("claude_session", None)
+    if not data.get("claude_session"):
+        data["claude_turns"] = 0
+    return dict(
+        chat_key=user_id,
+        session_id=data.get("claude_session"),
+        model_name=MODEL_NAME,
+        system_prompt=_system_prompt(user_id),
+        tool_specs=TOOL_SPECS,
+        max_turns=MAX_TOOL_ROUNDS + 1,
+    )
+
+
+def _warm_claude(app: Application) -> None:
+    """Deja Claude Code abierto para cada usuario (al arrancar, al cambiar el día
+    o la memoria), así el próximo mensaje no espera los ~5 s de apertura."""
+    import claude_backend
+
+    for user_id in ALLOWED_IDS:
+        if not claude_backend.is_busy(user_id):
+            claude_backend.warm(**_claude_kwargs(app.chat_data[user_id], user_id))
+
+
 async def _claude_reply(
-    chat_data: dict[str, Any], text: str, images: list[bytes], user_id: int
+    chat_data: dict[str, Any],
+    text: str,
+    images: list[bytes],
+    user_id: int,
+    live: _Live | None = None,
 ) -> str:
     """Respuesta con tu cuenta de Claude (ver claude_backend.py).
 
@@ -439,21 +475,14 @@ async def _claude_reply(
     import claude_backend  # sólo se importa en este modo
 
     data = chat_data
-    if data.get("claude_turns", 0) >= HISTORY_LIMIT // 2:
-        data.pop("claude_session", None)
-    if not data.get("claude_session"):
-        data["claude_turns"] = 0
     reply, session = await claude_backend.reply(
-        chat_key=user_id,
+        **_claude_kwargs(data, user_id),
         text=text,
-        session_id=data.get("claude_session"),
-        model_name=MODEL_NAME,
-        system_prompt=_system_prompt(user_id),
-        tool_specs=TOOL_SPECS,
         run_tool=partial(_run_tool, user_id=user_id),
         make_chart=_make_chart,
         images=images,
-        max_turns=MAX_TOOL_ROUNDS + 1,
+        on_text=live.update if live else None,
+        on_status=live.set_status if live else None,
     )
     data["claude_session"] = session
     data["claude_turns"] = data.get("claude_turns", 0) + 1
@@ -461,14 +490,18 @@ async def _claude_reply(
 
 
 async def _generate(
-    chat_data: dict[str, Any], text: str, user_id: int, images: list[bytes]
+    chat_data: dict[str, Any],
+    text: str,
+    user_id: int,
+    images: list[bytes],
+    live: _Live | None = None,
 ) -> str:
     """Genera la respuesta a `text` dentro de la conversación del chat."""
     history = chat_data.setdefault("history", [])
     history.append({"role": "user", "content": text})
     del history[:-HISTORY_LIMIT]
     if USE_CLAUDE_ACCOUNT:
-        reply = await _claude_reply(chat_data, text, images, user_id)
+        reply = await _claude_reply(chat_data, text, images, user_id, live)
     else:
         reply = await asyncio.to_thread(_agent_reply, list(history), images, user_id)
     history.append({"role": "assistant", "content": reply})
@@ -476,13 +509,128 @@ async def _generate(
     return reply
 
 
+def _plain(text: str) -> str:
+    """Sin parse_mode, Telegram mostraría el markdown tal cual: sacamos ** y #."""
+    return re.sub(r"(?m)^#{1,6}\s+", "", text.replace("**", ""))
+
+
 async def _send_reply(bot: Any, chat_id: int, reply: str, images: list[bytes]) -> None:
-    for png in images:
-        await bot.send_photo(chat_id=chat_id, photo=png)
-    # Sin parse_mode, Telegram mostraría el markdown tal cual: sacamos ** y #.
-    reply = re.sub(r"(?m)^#{1,6}\s+", "", reply.replace("**", ""))
-    for i in range(0, len(reply), TELEGRAM_TEXT_LIMIT):
-        await bot.send_message(chat_id=chat_id, text=reply[i : i + TELEGRAM_TEXT_LIMIT])
+    await _Live(bot, chat_id, images).finish(reply)
+
+
+# Lo que se muestra mientras usa cada herramienta (las de Strava, por el prefijo).
+_STATUS = {
+    "thinking": "Armando la respuesta",
+    "daily_summary": "Mirando tu día",
+    "sleep": "Mirando tu sueño",
+    "activities": "Mirando tus actividades",
+    "activity_detail": "Analizando el entrenamiento",
+    "planned_workouts": "Mirando el plan de tu entrenador",
+    "week_review": "Revisando tu semana",
+    "weather_forecast": "Consultando el clima",
+    "make_chart": "Haciendo el gráfico",
+    "strength_routine": "Mirando tu rutina de fuerza",
+    "strength_sessions": "Mirando tus sesiones de fuerza",
+    "strength_progress": "Revisando tu evolución de fuerza",
+    "log_strength": "Anotando en tu registro de fuerza",
+    "remember": "Guardando en tu memoria",
+    "update_memory": "Actualizando tu memoria",
+}
+
+
+class _Live:
+    """La respuesta en Telegram mientras se escribe: un mensaje que se va editando.
+
+    `update` guarda el texto nuevo (lo llama el modelo, muy seguido) y `flush` lo
+    muestra (lo llama `_handle` cada LIVE_INTERVAL, para no pasar los límites de
+    Telegram). Si algo falla al mostrar el avance, `finish` igual manda el final.
+    """
+
+    def __init__(self, bot: Any, chat_id: int, images: list[bytes]) -> None:
+        self.bot, self.chat_id, self.images = bot, chat_id, images
+        self.text = self.shown = self.status = ""
+        self.message_id: int | None = None
+        self.photos_sent = 0
+        self.paused_until = 0.0
+        self.enabled = True
+
+    def update(self, text: str) -> None:
+        self.text, self.status = text, ""
+
+    def set_status(self, name: str) -> None:
+        # Si piensa sin haber consultado nada, la respuesta sale enseguida: no avisamos.
+        if name != "thinking" or self.status:
+            self.status = _STATUS.get(name, "Consultando tus datos")
+
+    async def _send_photos(self) -> None:
+        while self.photos_sent < len(self.images):
+            await self.bot.send_photo(chat_id=self.chat_id, photo=self.images[self.photos_sent])
+            self.photos_sent += 1
+
+    async def flush(self) -> None:
+        text = _plain(self.text).strip()
+        if self.status:
+            text = f"{text}\n\n{self.status}".strip()
+        if (
+            not self.enabled
+            or (len(text) < LIVE_MIN_CHARS and not self.status)
+            or text == self.shown
+            or time.monotonic() < self.paused_until
+        ):
+            return
+        body = text[: TELEGRAM_TEXT_LIMIT - 1] + "…"
+        try:
+            if self.message_id is None:
+                msg = await self.bot.send_message(chat_id=self.chat_id, text=body)
+                self.message_id = msg.message_id
+            else:
+                await self.bot.edit_message_text(
+                    chat_id=self.chat_id, message_id=self.message_id, text=body
+                )
+            self.shown = text
+        except RetryAfter as exc:
+            self.paused_until = time.monotonic() + _seconds(exc.retry_after)
+        except BadRequest as exc:
+            if "not modified" not in str(exc).lower():
+                self.enabled = False
+                log.warning("no pude mostrar el avance: %s", exc)
+        except TelegramError as exc:  # p. ej. timeout: no insistir, va el final
+            self.enabled = False
+            log.warning("no pude mostrar el avance: %s", exc)
+
+    async def finish(self, reply: str) -> None:
+        reply = _plain(reply)
+        chunks = [
+            reply[i : i + TELEGRAM_TEXT_LIMIT] for i in range(0, len(reply), TELEGRAM_TEXT_LIMIT)
+        ]
+        if self.message_id is not None and chunks and await self._edit_final(chunks[0]):
+            chunks = chunks[1:]
+            for chunk in chunks:
+                await self.bot.send_message(chat_id=self.chat_id, text=chunk)
+            await self._send_photos()
+            return
+        await self._send_photos()
+        for chunk in chunks:
+            await self.bot.send_message(chat_id=self.chat_id, text=chunk)
+
+    async def _edit_final(self, text: str) -> bool:
+        for _ in range(2):
+            try:
+                await self.bot.edit_message_text(
+                    chat_id=self.chat_id, message_id=self.message_id, text=text
+                )
+                return True
+            except RetryAfter as exc:
+                await asyncio.sleep(_seconds(exc.retry_after))
+            except BadRequest as exc:
+                return "not modified" in str(exc).lower()
+            except TelegramError:
+                await asyncio.sleep(1)
+        return False
+
+
+def _seconds(value: Any) -> float:
+    return value.total_seconds() if isinstance(value, timedelta) else float(value)
 
 
 # --- Handlers de Telegram ---------------------------------------------------- #
@@ -560,23 +708,32 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
     images: list[bytes] = []
     user_id = update.effective_user.id
     t0 = time.monotonic()
-    task = asyncio.ensure_future(_generate(context.chat_data, text, user_id, images))
+    live = _Live(context.bot, update.effective_chat.id, images)
+    task = asyncio.ensure_future(
+        _generate(context.chat_data, text, user_id, images, live)
+    )
+    typing_at = first_at = 0.0
     try:
         while not task.done():
             # Telegram limpia el "escribiendo…" a los ~5s; lo refrescamos.
-            await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
-            # Esperamos hasta 4 s, pero despertamos apenas está la respuesta.
-            await asyncio.wait({task}, timeout=4.0)
+            if live.message_id is None and time.monotonic() - typing_at >= 4:
+                typing_at = time.monotonic()
+                await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+            await live.flush()
+            if live.message_id is not None and not first_at:
+                first_at = time.monotonic()
+            # Esperamos un rato, pero despertamos apenas está la respuesta.
+            await asyncio.wait({task}, timeout=LIVE_INTERVAL)
         reply = task.result()
     except Exception as exc:  # noqa: BLE001 - queremos avisar cualquier fallo
         log.exception("fallo generando respuesta (tras %.1f s)", time.monotonic() - t0)
         await update.message.reply_text(f"Se me rompió algo: {exc}")
         return
 
-    await _send_reply(context.bot, update.effective_chat.id, reply, images)
+    await live.finish(reply)
     log.info(
-        "respondido en %.1f s (%d caracteres, %d gráficos)",
-        time.monotonic() - t0, len(reply), len(images),
+        "respondido en %.1f s (primer texto a los %.1f s, %d caracteres, %d gráficos)",
+        time.monotonic() - t0, (first_at or time.monotonic()) - t0, len(reply), len(images),
     )
 
 
@@ -657,6 +814,11 @@ async def _send_weekly_report(app: Application, week: str) -> None:
 
 async def _scheduler(app: Application) -> None:
     while True:
+        if USE_CLAUDE_ACCOUNT:
+            try:
+                _warm_claude(app)
+            except Exception:  # noqa: BLE001 - es sólo una optimización
+                log.warning("no pude abrir Claude Code de antemano", exc_info=True)
         try:
             state = _load_state()
             now = datetime.now()
