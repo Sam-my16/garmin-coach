@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+import agent_metrics
+
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
@@ -36,6 +38,7 @@ from claude_agent_sdk import (
     ResultMessage,
     StreamEvent,
     TextBlock,
+    ToolUseBlock,
     create_sdk_mcp_server,
     tool,
 )
@@ -169,11 +172,13 @@ def _build_server(tool_specs: list[dict[str, Any]], ctx: dict[str, Any]):
 
         async def handler(args: dict[str, Any], _name: str = name) -> dict[str, Any]:
             ctx["tool_calls"] += 1
+            if ctx.get("metrics"):
+                ctx["metrics"].tools[_name] += 1
             if _name == "make_chart":
                 result = ctx["make_chart"](args, ctx["images"])
             else:
                 result = await asyncio.to_thread(ctx["run_tool"], _name, args)
-            log.info("tool %s(%s) -> %s", _name, args, list(result))
+            log.info("tool %s", _name)
             text = json.dumps(result, ensure_ascii=False, default=str)
             return {"content": [{"type": "text", "text": text}], "is_error": "error" in result}
 
@@ -319,7 +324,8 @@ class _Chat:
                     client = await self._connect()
                 t1 = time.monotonic()
                 try:
-                    result = await _ask(client, text, self.session_id, self.ctx.get("on_text"), self.ctx.get("on_status"))
+                    result = await _ask(client, text, self.session_id, self.ctx.get("on_text"),
+                                        self.ctx.get("on_status"), self.ctx.get("metrics"))
                 except QuotaExceeded:
                     raise
                 except Exception as exc:
@@ -337,7 +343,8 @@ class _Chat:
                     except Exception:  # noqa: BLE001
                         pass
                     client = await self._connect()
-                    result = await _ask(client, text, self.session_id, self.ctx.get("on_text"), self.ctx.get("on_status"))
+                    result = await _ask(client, text, self.session_id, self.ctx.get("on_text"),
+                                        self.ctx.get("on_status"), self.ctx.get("metrics"))
                 self.session_id = result[1]
                 log.info(
                     "claude: %.1f s (abrir Claude Code %s, modelo+tools %.1f s, %d tools)",
@@ -448,6 +455,7 @@ async def reply(
     make_chart: Callable[[dict[str, Any], list[bytes]], dict],
     images: list[bytes],
     max_turns: int,
+    metrics: agent_metrics.Request | None = None,
     on_text: Callable[[str], None] | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> tuple[str, str | None]:
@@ -477,7 +485,7 @@ async def reply(
         texts, new_session, result_error = await chat.ask(
             text,
             {"run_tool": run_tool, "make_chart": make_chart, "images": images,
-             "on_text": on_text, "on_status": on_status},
+             "on_text": on_text, "on_status": on_status, "metrics": metrics},
         )
     except QuotaExceeded:
         raise
@@ -488,6 +496,8 @@ async def reply(
         raise QuotaExceeded() from exc
     if result_error:
         if "max_turns" in result_error:
+            if metrics:
+                metrics.status = "max_turns"
             return "Me quedé dando vueltas consultando datos. Probá reformular la pregunta.", new_session
         raise RuntimeError(f"Claude Code: {result_error}")
     return ("\n\n".join(t for t in texts if t.strip()) or "(sin respuesta)"), new_session
@@ -499,6 +509,7 @@ async def _ask(
     session_id: str | None,
     on_text: Callable[[str], None] | None = None,
     on_status: Callable[[str], None] | None = None,
+    metrics: agent_metrics.Request | None = None,
 ) -> tuple[list[str], str | None, str | None]:
     texts: list[str] = []
     new_session = session_id
@@ -514,7 +525,7 @@ async def _ask(
                 rejected = True
                 resets_at = info.resets_at
         elif isinstance(msg, StreamEvent):
-            if on_text is None or msg.parent_tool_use_id:
+            if msg.parent_tool_use_id:
                 continue
             block = msg.event.get("content_block") or {}
             if on_status and block.get("type") == "tool_use":
@@ -526,12 +537,21 @@ async def _ask(
                 partial = ""  # cada ronda de herramientas empieza un mensaje nuevo
             elif delta.get("type") == "text_delta":
                 partial += delta.get("text") or ""
-                on_text(partial)
+                if metrics and partial.strip():
+                    metrics.first_text()
+                if on_text:
+                    on_text(partial)
         elif isinstance(msg, AssistantMessage):
+            if metrics:
+                for block in msg.content:
+                    if isinstance(block, ToolUseBlock) and not block.name.startswith(f"mcp__{SERVER}__"):
+                        metrics.tools[block.name] += 1
             if getattr(msg, "error", None) == "rate_limit":
                 rejected = True
             texts.extend(b.text for b in msg.content if isinstance(b, TextBlock))
         elif isinstance(msg, ResultMessage):
+            if metrics:
+                metrics.usage(msg.usage)
             new_session = msg.session_id
             if msg.is_error:
                 result_error = msg.subtype

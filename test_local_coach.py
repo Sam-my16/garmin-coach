@@ -28,7 +28,8 @@ def result(text, error=False):
 
 class QuotaTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        for setting in (patch.object(backend, "_retry_at", 0),
+        for setting in (patch.object(bot.agent_metrics.Request, "save"),
+                        patch.object(backend, "_retry_at", 0),
                         patch.object(bot, "USE_CLAUDE_ACCOUNT", True),
                         patch.object(bot.memory, "system_prompt_section", return_value="")):
             setting.start()

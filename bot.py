@@ -40,6 +40,7 @@ from telegram.ext import (
     filters,
 )
 
+import agent_metrics
 import charts
 import fatigue
 import garmin_core
@@ -483,7 +484,8 @@ def _take_image(result: dict, images: list[bytes]) -> dict:
     return {**result, "sent": "el gráfico se le envía al usuario como imagen"}
 
 
-def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: int) -> str:
+def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: int,
+                 metrics: agent_metrics.Request) -> str:
     """Loop síncrono de function-calling. Se ejecuta en un thread aparte.
 
     Los gráficos que genere el modelo se acumulan en `images` (PNG).
@@ -499,6 +501,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: in
             tools=TOOL_SPECS,
             tool_choice="auto",
         )
+        metrics.usage(getattr(resp, "usage", None))
         msg = resp.choices[0].message
         tool_calls = getattr(msg, "tool_calls", None) or []
 
@@ -522,6 +525,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: in
             return msg.content or "(sin respuesta)"
 
         for tc in tool_calls:
+            metrics.tools[tc.function.name] += 1
             try:
                 args = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
@@ -530,7 +534,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: in
                 result = _make_chart(args, images)
             else:
                 result = _take_image(_run_tool(tc.function.name, args, user_id), images)
-            log.info("tool %s(%s) -> %s", tc.function.name, args, list(result))
+            log.info("tool %s", tc.function.name)
             messages.append(
                 {
                     "role": "tool",
@@ -540,6 +544,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: in
                 }
             )
 
+    metrics.status = "max_turns"
     return "Me quedé dando vueltas consultando datos. Probá reformular la pregunta."
 
 
@@ -574,6 +579,7 @@ async def _claude_reply(
     text: str,
     images: list[bytes],
     user_id: int,
+    metrics: agent_metrics.Request,
     live: _Live | None = None,
 ) -> str:
     """Respuesta con tu cuenta de Claude (ver claude_backend.py).
@@ -601,10 +607,13 @@ async def _claude_reply(
             run_tool=run_tool,
             make_chart=_make_chart,
             images=images,
+            metrics=metrics,
             on_text=live.update if live else None,
             on_status=live.set_status if live else None,
         )
     except claude_backend.QuotaExceeded:
+        metrics.mode = "local"
+        metrics.first_text_ms = None
         if live:
             live.update("Consultando en modo local")
         notice = "Modo local · Claude alcanzó su límite de uso.\n\n"
@@ -614,6 +623,8 @@ async def _claude_reply(
             local_coach.answer, text, user_id, images, data.get("local_topic")
         )
         data["local_topic"] = topic
+        if topic:
+            metrics.tools["local." + topic] += 1
         return notice + result
     data.pop("local_topic", None)
     data["claude_session"] = session
@@ -632,10 +643,23 @@ async def _generate(
     history = chat_data.setdefault("history", [])
     history.append({"role": "user", "content": text})
     del history[:-HISTORY_LIMIT]
-    if USE_CLAUDE_ACCOUNT:
-        reply = await _claude_reply(chat_data, text, images, user_id, live)
-    else:
-        reply = await asyncio.to_thread(_agent_reply, list(history), images, user_id)
+    metrics = agent_metrics.Request("claude" if USE_CLAUDE_ACCOUNT else "litellm", len(text))
+    output_chars = None
+    try:
+        if USE_CLAUDE_ACCOUNT:
+            reply = await _claude_reply(chat_data, text, images, user_id, metrics, live)
+        else:
+            reply = await asyncio.to_thread(_agent_reply, list(history), images, user_id, metrics)
+        metrics.first_text()
+        output_chars = len(_plain(reply))
+    except asyncio.CancelledError:
+        metrics.status = "cancelled"
+        raise
+    except Exception:
+        metrics.status = "error"
+        raise
+    finally:
+        await asyncio.to_thread(metrics.save, metrics.elapsed(), output_chars, len(images))
     history.append({"role": "assistant", "content": reply})
     del history[:-HISTORY_LIMIT]
     return reply
