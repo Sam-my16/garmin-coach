@@ -28,6 +28,8 @@ from typing import Any, Callable, Optional
 from dotenv import load_dotenv
 from garminconnect import Garmin
 
+import plan_history
+
 # Rutas ancladas a la carpeta del proyecto: así funciona sin importar desde
 # dónde se lance (p. ej. Claude Desktop arranca el MCP con un cwd cualquiera).
 _HERE = Path(__file__).resolve().parent
@@ -475,28 +477,35 @@ def planned_workouts(
     last = first + timedelta(days=days - 1)
 
     items: list[dict] = []
-    done: list[dict] = []
     y, m = first.year, first.month
     while (y, m) <= (last.year, last.month):
         cal = _call(client, "get_scheduled_workouts", y, m) or {}
-        for i in cal.get("calendarItems") or []:
-            if not first.isoformat() <= (i.get("date") or "") <= last.isoformat():
-                continue
-            if i.get("itemType") == "workout":
-                items.append(i)
-            elif i.get("itemType") == "activity":
-                # En el calendario la distancia viene en cm y la duración en ms.
-                done.append({
-                    "date": i.get("date"),
-                    "title": i.get("title"),
-                    "distance_km": _round((i.get("distance") or 0) / 100_000, 2),
-                    "duration_min": _round((i.get("duration") or 0) / 60_000, 0),
-                })
+        items += [
+            i for i in cal.get("calendarItems") or []
+            if i.get("itemType") == "workout"
+            and first.isoformat() <= (i.get("date") or "") <= last.isoformat()
+        ]
         y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+    # Lo ya hecho en el rango. `workoutId` dice si la actividad era una sesión del
+    # entrenador (al completarla, TrainingPeaks borra el agendado del calendario).
+    done: list[dict] = []
+    if first <= date.today():
+        upto = min(last, date.today()).isoformat()
+        for a in _call(client, "get_activities_by_date", first.isoformat(), upto) or []:
+            done.append({
+                "date": (a.get("startTimeLocal") or "")[:10],
+                "name": a.get("activityName"),
+                "type": _dig(a, "activityType", "typeKey"),
+                "distance_km": _round((a.get("distance") or 0) / 1000, 2),
+                "duration_min": _round((a.get("duration") or 0) / 60, 0),
+                "from_coach_plan": bool(a.get("workoutId")),
+            })
 
     out = []
     for i in sorted(items, key=lambda x: x.get("date") or ""):
         entry: dict[str, Any] = {
+            "workout_id": i.get("workoutId"),
             "date": i.get("date"),
             "title": i.get("title"),
             "sport": i.get("sportTypeKey"),
@@ -518,6 +527,9 @@ def planned_workouts(
                 _steps(seg.get("workoutSteps") or [], lines)
             entry["steps"] = lines
         out.append(entry)
+    # TrainingPeaks borra la sesión al completarla: guardamos el detalle para
+    # poder evaluar después lo hecho contra lo planificado.
+    plan_history.save([e for e in out if e.get("steps") is not None])
     return {
         "from": first.isoformat(),
         "to": last.isoformat(),
@@ -526,9 +538,10 @@ def planned_workouts(
         "completed_activities": sorted(done, key=lambda x: x["date"] or ""),
         "note": (
             "Al completar una sesión del entrenador, el agendado desaparece del "
-            "calendario y queda la actividad hecha (a menudo con el título de la "
-            "sesión, p. ej. '... - 6 x 600mts'): un día pasado con actividad no es "
-            "descanso. Un día sin sesión agendada ni actividad = descanso o libre."
+            "calendario y queda en completed_activities con from_coach_plan=true "
+            "(el nombre suele llevar el título de la sesión). from_coach_plan=false "
+            "es una actividad extra del atleta. Un día sin sesión agendada ni "
+            "actividad = descanso o libre."
         ),
     }
 

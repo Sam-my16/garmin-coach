@@ -10,3 +10,6 @@ bot.log*
 # memoria del bot: planes y datos de salud personales
 bot_memory.json
 .bot_memory.*
+plan_history.json
+.plan_history.*
+.bot_state.json

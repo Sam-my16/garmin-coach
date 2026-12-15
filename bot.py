@@ -19,9 +19,10 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -43,6 +44,7 @@ import charts
 import garmin_core
 import memory
 import weather
+import weekly
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -126,7 +128,28 @@ SYSTEM_PROMPT = (
     "Si ves señales de riesgo (dolor, enfermedad, HRV o sueño muy por debajo de "
     "lo habitual, fatiga acumulada), decilo con los datos y ajustá la propuesta "
     "(menos extra, o postergarlo). Los objetivos guardados en memoria son "
-    "contexto para estas propuestas, no un plan paralelo al del entrenador."
+    "contexto para estas propuestas, no un plan paralelo al del entrenador. "
+    "EVALUACIÓN SEMANAL (cuando pidan evaluar la semana o el cumplimiento): usá "
+    "week_review y, si hace falta ver cómo salieron las pasadas de una sesión "
+    "clave, activity_detail de ese día. Estructura, breve y con números: "
+    "1) Cumplimiento: sesiones del plan hechas / planificadas, cuáles faltaron "
+    "(si hay una actividad sin vincular el día anterior o el siguiente, "
+    "probablemente la movió: decilo así) y qué extras hizo; km de la semana. "
+    "2) Ejecución: en las sesiones clave (calidad y fondo), si respetó lo que "
+    "pedía el plan (RPE, ritmo o zona objetivo, estructura), comparando con el "
+    "RPE que cargó; señalá si las suaves salieron demasiado rápidas o con FC "
+    "alta, considerando el clima. "
+    "3) Carga: km y carga contra las 4 semanas anteriores (subida brusca > ~15-"
+    "20 % o bajada), y reparto de intensidad (en corredores de fondo, la mayor "
+    "parte del tiempo suave). "
+    "4) Recuperación: sueño, FC en reposo y HRV contra su rango; si empeoran "
+    "junto con la carga, marcalo. "
+    "5) Para la semana que viene: 2-3 sugerencias concretas de ejecución del "
+    "plan del entrenador (no un plan nuevo), integrando los objetivos que haya "
+    "pedido el atleta según los criterios de arriba. "
+    "Si la semana está en curso, evaluá lo que va y mencioná lo que falta. "
+    "No inventes lo que pedía una sesión si sólo está el título: interpretá el "
+    "título con prudencia."
 )
 
 # --- Definición de tools para el LLM ------------------------------------------
@@ -244,6 +267,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     weather.TOOL_SPEC,
+    weekly.TOOL_SPEC,
     *memory.TOOL_SPECS,
 ]
 
@@ -277,6 +301,13 @@ def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> di
             return {"error": f"clima: no pude leer tu ubicación de Garmin ({exc})"}
         except TypeError as exc:
             return {"error": f"argumentos inválidos para {name}: {exc}"}
+    if name == "week_review":
+        try:
+            return weekly.week_review(**args)
+        except garmin_core.GarminAuthError as exc:
+            return {"error": f"auth Garmin: {exc}"}
+        except (garmin_core.GarminDataError, ValueError, TypeError) as exc:
+            return {"error": f"week_review: {exc}"}
     fn = garmin_core.TOOLS.get(name)
     if fn is None:
         return {"error": f"herramienta desconocida: {name}"}
@@ -369,7 +400,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: in
 
 
 async def _claude_reply(
-    context: ContextTypes.DEFAULT_TYPE, text: str, images: list[bytes], user_id: int
+    chat_data: dict[str, Any], text: str, images: list[bytes], user_id: int
 ) -> str:
     """Respuesta con tu cuenta de Claude (ver claude_backend.py).
 
@@ -378,7 +409,7 @@ async def _claude_reply(
     """
     import claude_backend  # sólo se importa en este modo
 
-    data = context.chat_data
+    data = chat_data
     if data.get("claude_turns", 0) >= HISTORY_LIMIT // 2:
         data.pop("claude_session", None)
     if not data.get("claude_session"):
@@ -400,6 +431,31 @@ async def _claude_reply(
     return reply
 
 
+async def _generate(
+    chat_data: dict[str, Any], text: str, user_id: int, images: list[bytes]
+) -> str:
+    """Genera la respuesta a `text` dentro de la conversación del chat."""
+    history = chat_data.setdefault("history", [])
+    history.append({"role": "user", "content": text})
+    del history[:-HISTORY_LIMIT]
+    if USE_CLAUDE_ACCOUNT:
+        reply = await _claude_reply(chat_data, text, images, user_id)
+    else:
+        reply = await asyncio.to_thread(_agent_reply, list(history), images, user_id)
+    history.append({"role": "assistant", "content": reply})
+    del history[:-HISTORY_LIMIT]
+    return reply
+
+
+async def _send_reply(bot: Any, chat_id: int, reply: str, images: list[bytes]) -> None:
+    for png in images:
+        await bot.send_photo(chat_id=chat_id, photo=png)
+    # Sin parse_mode, Telegram mostraría el markdown tal cual: sacamos ** y #.
+    reply = re.sub(r"(?m)^#{1,6}\s+", "", reply.replace("**", ""))
+    for i in range(0, len(reply), TELEGRAM_TEXT_LIMIT):
+        await bot.send_message(chat_id=chat_id, text=reply[i : i + TELEGRAM_TEXT_LIMIT])
+
+
 # --- Handlers de Telegram ---------------------------------------------------- #
 
 def _authorized(update: Update) -> bool:
@@ -410,16 +466,15 @@ def _authorized(update: Update) -> bool:
     return True
 
 
-def _history(context: ContextTypes.DEFAULT_TYPE) -> list[dict[str, Any]]:
-    return context.chat_data.setdefault("history", [])
-
-
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     await update.message.reply_text(
         "Hola. Soy tu coach con acceso a tus datos de Garmin.\n"
         "Escribime lo que quieras, o usá /hoy, /ayer, /sueno, /actividades.\n"
+        "/semana evalúa la semana en curso contra el plan de tu entrenador "
+        "(/semana pasada, la anterior). Los domingos a la noche te mando el "
+        "informe de la semana.\n"
         "También puedo analizar un entrenamiento por fecha y mandarte gráficos "
         "(p. ej. «compará en un gráfico el ritmo de los 4×1 km del 18/11 y el 25/11»).\n"
         "Me acuerdo de tus planes, objetivos, lesiones y progreso entre charlas: "
@@ -473,18 +528,10 @@ async def cmd_olvidar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
     if not _authorized(update):
         return
-    history = _history(context)
-    history.append({"role": "user", "content": text})
-    del history[:-HISTORY_LIMIT]
-
     images: list[bytes] = []
     user_id = update.effective_user.id
     t0 = time.monotonic()
-    if USE_CLAUDE_ACCOUNT:
-        coro = _claude_reply(context, text, images, user_id)
-    else:
-        coro = asyncio.to_thread(_agent_reply, list(history), images, user_id)
-    task = asyncio.ensure_future(coro)
+    task = asyncio.ensure_future(_generate(context.chat_data, text, user_id, images))
     try:
         while not task.done():
             # Telegram limpia el "escribiendo…" a los ~5s; lo refrescamos.
@@ -497,13 +544,7 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
         await update.message.reply_text(f"Se me rompió algo: {exc}")
         return
 
-    history.append({"role": "assistant", "content": reply})
-    del history[:-HISTORY_LIMIT]
-    for png in images:
-        await update.message.reply_photo(photo=png)
-    reply = reply.replace("**", "")  # sin parse_mode, Telegram mostraría los asteriscos
-    for i in range(0, len(reply), TELEGRAM_TEXT_LIMIT):
-        await update.message.reply_text(reply[i : i + TELEGRAM_TEXT_LIMIT])
+    await _send_reply(context.bot, update.effective_chat.id, reply, images)
     log.info(
         "respondido en %.1f s (%d caracteres, %d gráficos)",
         time.monotonic() - t0, len(reply), len(images),
@@ -520,6 +561,96 @@ def _quick(prompt: str):
     return _cmd
 
 
+WEEK_PROMPT = (
+    "Evaluá mi semana {which} ({week}): cumplimiento del plan del entrenador, "
+    "cómo ejecuté las sesiones clave, carga y recuperación, y sugerencias "
+    "para la semana siguiente."
+)
+
+
+async def cmd_semana(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    arg = " ".join(context.args or []).strip().lower()
+    if arg in ("pasada", "anterior", "last"):
+        text = WEEK_PROMPT.format(which="pasada", week="week_review con week='last'")
+    else:
+        text = WEEK_PROMPT.format(which="en curso", week="week_review con week='this'")
+    await _handle(update, context, text)
+
+
+# --- Tareas programadas: copia diaria del plan e informe de los domingos ------ #
+
+STATE_FILE = Path(__file__).resolve().parent / ".bot_state.json"
+WEEKLY_REPORT = os.getenv("WEEKLY_REPORT", "1") != "0"
+WEEKLY_REPORT_HOUR = int(os.getenv("WEEKLY_REPORT_HOUR", "21"))  # domingos, hora local
+SCHEDULER_TICK = 300  # segundos
+
+
+def _load_state() -> dict[str, Any]:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state: dict[str, Any]) -> None:
+    STATE_FILE.write_text(json.dumps(state, indent=1), encoding="utf-8")
+
+
+def _report_due(now: datetime, state: dict[str, Any]) -> str | None:
+    """Lunes de la semana a informar, o None. El domingo desde WEEKLY_REPORT_HOUR;
+    si la PC estaba apagada, se recupera el lunes antes del mediodía."""
+    monday = (now - timedelta(days=now.weekday())).date()
+    if now.weekday() == 6 and now.hour >= WEEKLY_REPORT_HOUR:
+        week = monday
+    elif now.weekday() == 0 and now.hour < 12:
+        week = monday - timedelta(days=7)
+    else:
+        return None
+    return None if state.get("report_week") == week.isoformat() else week.isoformat()
+
+
+async def _send_weekly_report(app: Application, week: str) -> None:
+    text = (
+        "[Informe automático del domingo] "
+        + WEEK_PROMPT.format(which=f"del {week}", week=f"week_review con week='{week}'")
+        + " Empezá con un título corto tipo «Resumen de tu semana»."
+    )
+    for user_id in sorted(ALLOWED_IDS):
+        images: list[bytes] = []
+        t0 = time.monotonic()
+        try:
+            reply = await _generate(app.chat_data[user_id], text, user_id, images)
+            await _send_reply(app.bot, user_id, reply, images)
+            log.info("informe semanal %s enviado a %s en %.1f s", week, user_id, time.monotonic() - t0)
+        except Exception:  # noqa: BLE001
+            log.exception("no pude mandar el informe semanal a %s", user_id)
+
+
+async def _scheduler(app: Application) -> None:
+    while True:
+        try:
+            state = _load_state()
+            now = datetime.now()
+            today = now.date().isoformat()
+            if state.get("plan_snapshot") != today:
+                # Copia del plan de las próximas 2 semanas: si después la sesión se
+                # completa y TrainingPeaks la borra, queda el detalle para evaluarla.
+                await asyncio.to_thread(garmin_core.planned_workouts, "today", 14)
+                state["plan_snapshot"] = today
+                _save_state(state)
+                log.info("copia del plan del entrenador actualizada")
+            week = _report_due(now, state) if WEEKLY_REPORT and ALLOWED_IDS else None
+            if week:
+                state["report_week"] = week  # antes de mandarlo: nunca dos veces
+                _save_state(state)
+                await _send_weekly_report(app, week)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - p. ej. sin red: reintenta en el próximo tick
+            log.warning("tarea programada falló; reintento en %s s", SCHEDULER_TICK, exc_info=True)
+        await asyncio.sleep(SCHEDULER_TICK)
+
+
 def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -527,15 +658,24 @@ def main() -> None:
     if not ALLOWED_IDS:
         log.warning("TELEGRAM_ALLOWED_IDS vacío: el bot responde a CUALQUIERA.")
 
-    builder = Application.builder().token(token)
-    if USE_CLAUDE_ACCOUNT:
-        import claude_backend
+    async def _post_init(app: Application) -> None:
+        app.bot_data["scheduler"] = asyncio.create_task(_scheduler(app), name="scheduler")
 
-        async def _close_claude(_app: Application) -> None:
+    async def _post_shutdown(app: Application) -> None:
+        task = app.bot_data.get("scheduler")
+        if task:
+            task.cancel()
+        if USE_CLAUDE_ACCOUNT:
+            import claude_backend
+
             await claude_backend.close_all()
 
-        builder = builder.post_shutdown(_close_claude)
-    app = builder.build()
+    app = (
+        Application.builder().token(token)
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("reset", cmd_reset))
@@ -545,6 +685,7 @@ def main() -> None:
     app.add_handler(CommandHandler("ayer", _quick("¿Cómo me fue ayer? Resumen y análisis.")))
     app.add_handler(CommandHandler("sueno", _quick("¿Cómo dormí anoche? Analizá el sueño.")))
     app.add_handler(CommandHandler("actividades", _quick("Mostrame mis últimas actividades y comentálas.")))
+    app.add_handler(CommandHandler("semana", cmd_semana))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     log.info("bot arrancando (modelo=%s, IDs permitidos=%s)", MODEL_NAME, ALLOWED_IDS or "TODOS")
