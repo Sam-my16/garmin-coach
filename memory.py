@@ -32,7 +32,7 @@ CATEGORIES = {
     "preferencia": "Preferencias y contexto",
 }
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 def _load() -> dict[str, Any]:
@@ -92,6 +92,15 @@ def remember(user_id: int, category: str, text: str) -> dict:
         user["entries"].append(entry)
         _save(data)
     return {"ok": True, "saved": entry}
+
+
+def save_race(user_id: int, category: str, prefix: str, text: str) -> dict:
+    """Una meta por distancia y una marca por distancia y día."""
+    with _lock:
+        for entry in entries(user_id):
+            if entry["category"] == category and entry["text"].startswith(prefix):
+                return update(user_id, entry["id"], text)
+        return remember(user_id, category, text)
 
 
 def update(user_id: int, id: int, text: str, category: str | None = None) -> dict:
@@ -235,6 +244,8 @@ PROMPT_RULES = (
     "para su carrera). Cuando el atleta te cuente un plan u objetivo a futuro, un "
     "avance o hito, una lesión, o una preferencia que importe para entrenarlo, "
     "guardalo con remember sin preguntar (con fechas absolutas, no 'el sábado'). "
+    "Para metas de carrera con tiempo y marcas a fondo usá exclusivamente race_plan "
+    "al guardar o corregir. No guardes simulaciones. "
     "Si algo ya guardado cambió, usá update_memory en vez de duplicar; si ya no "
     "vale (plan cumplido o cancelado, lesión curada), forget. No guardes números "
     "de Garmin que podés volver a consultar ni charla trivial. Mencioná brevemente "

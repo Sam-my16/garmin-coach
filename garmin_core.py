@@ -28,7 +28,9 @@ from typing import Any, Callable, Optional
 from dotenv import load_dotenv
 from garminconnect import Garmin
 
+import long_run
 import plan_history
+import training_history
 
 # Rutas ancladas a la carpeta del proyecto: así funciona sin importar desde
 # dónde se lance (p. ej. Claude Desktop arranca el MCP con un cwd cualquiera).
@@ -185,7 +187,7 @@ def sleep(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -
     def _min(seconds: Any) -> Any:
         return round(seconds / 60) if isinstance(seconds, (int, float)) else None
 
-    return {
+    result = {
         "date": cdate,
         "sleep_score": score,
         "quality": qualifier,
@@ -198,6 +200,9 @@ def sleep(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -
         "avg_overnight_hrv": data.get("avgOvernightHrv"),
         "body_battery_change": data.get("bodyBatteryChange"),
     }
+    if dto:
+        training_history.archive("sleep", [(cdate, cdate, result)])
+    return result
 
 
 def daily_summary(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> dict:
@@ -283,6 +288,7 @@ def _lap(i: int, lap: dict) -> dict:
     pace_s, pace = _pace(secs, dist)
     return {
         "n": i,
+        "intensity": lap.get("intensityType"),
         "distance_m": _round(dist, 0),
         "time_s": _round(secs, 1),
         "pace": pace,
@@ -325,6 +331,30 @@ def _activity_weather(client: Garmin, activity_id: Any) -> Optional[dict]:
     }
 
 
+FEEL = {0: "muy mal", 25: "mal", 50: "normal", 75: "bien", 100: "muy bien"}
+
+
+def activity_feedback(client: Garmin, activity_id: Any, day: str) -> dict:
+    """La API da el esfuerzo en décimas y la sensación en cinco categorías."""
+    try:
+        summary = _call(client, "get_activity", activity_id).get("summaryDTO")
+    except (GarminDataError, AttributeError):
+        return {}
+    if not isinstance(summary, dict) or not summary:
+        return {}
+    result = {}
+    rpe = summary.get("directWorkoutRpe")
+    if isinstance(rpe, (int, float)) and 0 < rpe <= 100:
+        result["rpe"] = round(rpe / 10, 1)
+    feel = summary.get("directWorkoutFeel")
+    if feel in FEEL:
+        result["feel"] = FEEL[feel]
+    if summary.get("directWorkoutComplianceScore") is not None:
+        result["garmin_compliance"] = summary["directWorkoutComplianceScore"]
+    training_history.archive("feedback", [(activity_id, day, result)])
+    return result
+
+
 def activity_detail(
     day: Optional[str | int] = None,
     sport: Optional[str] = None,
@@ -355,6 +385,8 @@ def activity_detail(
             laps = []
         out.append({
             "activity_id": aid,
+            **activity_feedback(client, aid, d),
+            "planned_workout": plan_history.get(a.get("workoutId")),
             "name": a.get("activityName"),
             "type": _dig(a, "activityType", "typeKey"),
             "start": a.get("startTimeLocal"),
@@ -383,6 +415,9 @@ def activity_detail(
             "weather": _activity_weather(client, aid),
             "laps": [_lap(i, lap) for i, lap in enumerate(laps, 1)],
         })
+    if out:
+        training_history.archive("laps", [(a["activity_id"], d, a["laps"]) for a in out if a["laps"]])
+        training_history.archive("weather", [(a["activity_id"], d, a["weather"]) for a in out if a["weather"]])
     return {"date": d, "count": len(out), "activities": out}
 
 
@@ -489,10 +524,14 @@ def planned_workouts(
 
     # Lo ya hecho en el rango. `workoutId` dice si la actividad era una sesión del
     # entrenador (al completarla, TrainingPeaks borra el agendado del calendario).
+    # Se piden también los 30 días previos, para comparar con la salida más larga.
+    today = date.today()
+    since = min(first, today) - timedelta(days=long_run.WINDOW_DAYS)
+    acts = _call(client, "get_activities_by_date", since.isoformat(), today.isoformat()) or []
+    runs = long_run.runs(acts)
     done: list[dict] = []
-    if first <= date.today():
-        upto = min(last, date.today()).isoformat()
-        for a in _call(client, "get_activities_by_date", first.isoformat(), upto) or []:
+    for a in acts:
+        if first.isoformat() <= (a.get("startTimeLocal") or "")[:10] <= last.isoformat():
             done.append({
                 "date": (a.get("startTimeLocal") or "")[:10],
                 "name": a.get("activityName"),
@@ -507,6 +546,7 @@ def planned_workouts(
         entry: dict[str, Any] = {
             "workout_id": i.get("workoutId"),
             "date": i.get("date"),
+            "weekday": long_run.WEEKDAYS[date.fromisoformat(i["date"]).weekday()],
             "title": i.get("title"),
             "sport": i.get("sportTypeKey"),
         }
@@ -526,7 +566,15 @@ def planned_workouts(
             for seg in w.get("workoutSegments") or []:
                 _steps(seg.get("workoutSteps") or [], lines)
             entry["steps"] = lines
+        if "running" in (entry["sport"] or "") and (entry["date"] or "") >= today.isoformat():
+            warning = long_run.jump(
+                runs, date.fromisoformat(entry["date"]),
+                entry.get("est_distance_km"), entry.get("est_duration_min"),
+            )
+            if warning:
+                entry["long_run_warning"] = warning
         out.append(entry)
+    reference = long_run.longest(runs, today + timedelta(days=1))
     # TrainingPeaks borra la sesión al completarla: guardamos el detalle para
     # poder evaluar después lo hecho contra lo planificado.
     plan_history.save([e for e in out if e.get("steps") is not None])
@@ -536,6 +584,9 @@ def planned_workouts(
         "count": len(out),
         "workouts": out,
         "completed_activities": sorted(done, key=lambda x: x["date"] or ""),
+        "longest_run_30d_km": _round(reference),
+        "single_run_caution_above_km": _round(reference * long_run.LIMIT) if reference else None,
+        "long_run_max_steps_km": long_run.steps(reference) if reference else None,
         "note": (
             "Al completar una sesión del entrenador, el agendado desaparece del "
             "calendario y queda en completed_activities con from_coach_plan=true "
@@ -586,7 +637,7 @@ def hrv(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> 
     cdate = _cdate(day)
     data = _call(client, "get_hrv_data", cdate) or {}
     summary = data.get("hrvSummary") or {}
-    return {
+    result = {
         "date": cdate,
         "last_night_avg": summary.get("lastNightAvg"),
         "last_night_high": summary.get("lastNight5MinHigh"),
@@ -595,6 +646,9 @@ def hrv(day: Optional[str | int] = None, *, client: Optional[Garmin] = None) -> 
         "baseline_low": _dig(summary, "baseline", "lowUpper"),
         "baseline_high": _dig(summary, "baseline", "balancedUpper"),
     }
+    if summary:
+        training_history.archive("hrv", [(cdate, cdate, result)])
+    return result
 
 
 # Mapa nombre -> (función, descripción) para exponer como tools MCP / function-calling.

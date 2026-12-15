@@ -32,6 +32,7 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    RateLimitEvent,
     ResultMessage,
     StreamEvent,
     TextBlock,
@@ -40,6 +41,34 @@ from claude_agent_sdk import (
 )
 
 log = logging.getLogger("garmin-bot.claude")
+
+
+class QuotaExceeded(RuntimeError):
+    """La cuenta compartida por los chats agotó su cupo."""
+
+
+_retry_at = 0.0
+
+
+def quota_paused() -> bool:
+    return time.time() < _retry_at
+
+
+def _quota_message(text: str) -> bool:
+    return bool(re.search(
+        r"you(?:'ve|’ve| have) (?:hit|reached) your (?:[\w-]+ ){0,3}limit\b|"
+        r"claude (?:ai |code )?(?:usage )?limit reached|rate_limit_error|"
+        r"\brate limit (?:exceeded|reached)\b|\busage limit (?:exceeded|reached)\b",
+        text, re.IGNORECASE,
+    ))
+
+
+def _pause_for_quota(resets_at: int | None = None) -> None:
+    global _retry_at
+    now = time.time()
+    # Algunas versiones sólo dan un mensaje de texto. Volver a probar en 5 min.
+    until = resets_at if resets_at and resets_at > now else now + 300
+    _retry_at = max(_retry_at, until)
 
 PREFIX = "claude-code"
 SERVER = "garmin"
@@ -291,7 +320,12 @@ class _Chat:
                 t1 = time.monotonic()
                 try:
                     result = await _ask(client, text, self.session_id, self.ctx.get("on_text"), self.ctx.get("on_status"))
-                except Exception:  # noqa: BLE001
+                except QuotaExceeded:
+                    raise
+                except Exception as exc:
+                    if _quota_message(str(exc)):
+                        _pause_for_quota()
+                        raise QuotaExceeded() from exc
                     # Un proceso abierto hace horas pudo morir (p. ej. la PC se
                     # suspendió): reabrimos una vez, si todavía no hizo nada.
                     if not reused or self.ctx["tool_calls"]:
@@ -322,7 +356,10 @@ class _Chat:
                 pending.set_exception(exc if isinstance(exc, Exception) else RuntimeError(repr(exc)))
             if not isinstance(exc, Exception):
                 raise
-            log.exception("chat %s: Claude Code falló", self.key)
+            if isinstance(exc, QuotaExceeded):
+                log.info("Cupo de Claude agotado, modo local activo")
+            else:
+                log.exception("chat %s: Claude Code falló", self.key)
         finally:
             if _chats.get(self.key) is self:
                 del _chats[self.key]
@@ -392,7 +429,7 @@ def is_busy(chat_key: Any) -> bool:
 def warm(chat_key: Any, **kwargs: Any) -> None:
     """Deja Claude Code abierto y listo para el próximo mensaje (mismos
     argumentos que `_get_chat`). Si ya hay uno que sirve, no hace nada."""
-    if is_busy(chat_key):
+    if quota_paused() or is_busy(chat_key):
         return
     chat, new = _get_chat(chat_key, **kwargs)
     if new:
@@ -425,6 +462,8 @@ async def reply(
 
     Devuelve (respuesta, id de sesión para el próximo mensaje).
     """
+    if quota_paused():
+        raise QuotaExceeded()
     chat, _ = _get_chat(
         chat_key,
         session_id=session_id,
@@ -434,11 +473,19 @@ async def reply(
         max_turns=max_turns,
     )
 
-    texts, new_session, result_error = await chat.ask(
-        text,
-        {"run_tool": run_tool, "make_chart": make_chart, "images": images,
-         "on_text": on_text, "on_status": on_status},
-    )
+    try:
+        texts, new_session, result_error = await chat.ask(
+            text,
+            {"run_tool": run_tool, "make_chart": make_chart, "images": images,
+             "on_text": on_text, "on_status": on_status},
+        )
+    except QuotaExceeded:
+        raise
+    except Exception as exc:
+        if not _quota_message(str(exc)):
+            raise
+        _pause_for_quota()
+        raise QuotaExceeded() from exc
     if result_error:
         if "max_turns" in result_error:
             return "Me quedé dando vueltas consultando datos. Probá reformular la pregunta.", new_session
@@ -456,10 +503,17 @@ async def _ask(
     texts: list[str] = []
     new_session = session_id
     result_error: str | None = None
+    rejected = False
+    resets_at = None
     partial = ""
     await client.query(text)
     async for msg in client.receive_response():
-        if isinstance(msg, StreamEvent):
+        if isinstance(msg, RateLimitEvent):
+            info = msg.rate_limit_info
+            if info.status == "rejected":
+                rejected = True
+                resets_at = info.resets_at
+        elif isinstance(msg, StreamEvent):
             if on_text is None or msg.parent_tool_use_id:
                 continue
             block = msg.event.get("content_block") or {}
@@ -474,6 +528,8 @@ async def _ask(
                 partial += delta.get("text") or ""
                 on_text(partial)
         elif isinstance(msg, AssistantMessage):
+            if getattr(msg, "error", None) == "rate_limit":
+                rejected = True
             texts.extend(b.text for b in msg.content if isinstance(b, TextBlock))
         elif isinstance(msg, ResultMessage):
             new_session = msg.session_id
@@ -483,4 +539,8 @@ async def _ask(
                     result_error += f": {msg.result}"
             elif msg.result:
                 texts = [msg.result]  # el texto final de la respuesta
+    final_text = texts[-1].strip() if texts else ""
+    if rejected or _quota_message(result_error or "") or _quota_message(final_text):
+        _pause_for_quota(resets_at)
+        raise QuotaExceeded()
     return texts, new_session, result_error

@@ -17,11 +17,11 @@ from datetime import date, datetime, timedelta
 from typing import Any, Optional
 
 import garmin_core
+import long_run
 import plan_history
 import strength
 
 TREND_WEEKS = 4
-_FEEL = {0: "muy mal", 25: "mal", 50: "normal", 75: "bien", 100: "muy bien"}
 
 
 def _monday(week: Optional[str]) -> date:
@@ -74,22 +74,6 @@ def _summary(a: dict) -> dict:
     }
 
 
-def _feedback(client: Any, activity_id: Any) -> dict:
-    """RPE y sensación que carga el atleta al terminar (y el cumplimiento de Garmin)."""
-    try:
-        s = (client.get_activity(activity_id) or {}).get("summaryDTO") or {}
-    except Exception:  # noqa: BLE001 - es un dato opcional
-        return {}
-    out: dict[str, Any] = {}
-    if isinstance(s.get("directWorkoutRpe"), (int, float)):
-        out["rpe"] = round(s["directWorkoutRpe"] / 10, 1)
-    if isinstance(s.get("directWorkoutFeel"), (int, float)):
-        out["feel"] = _FEEL.get(s["directWorkoutFeel"], s["directWorkoutFeel"])
-    if s.get("directWorkoutComplianceScore") is not None:
-        out["garmin_compliance"] = s["directWorkoutComplianceScore"]
-    return out
-
-
 def _recovery_day(client: Any, day: str) -> dict:
     try:
         s = garmin_core.sleep(day, client=client)
@@ -120,10 +104,11 @@ def week_review(week: Optional[str] = None, *, client: Any = None) -> dict:
         raise ValueError("esa semana todavía no empezó")
     days = [(mon + timedelta(days=i)).isoformat() for i in range((last_day - mon).days + 1)]
     trend_start = mon - timedelta(days=7 * TREND_WEEKS)
+    since = min(trend_start, mon - timedelta(days=long_run.WINDOW_DAYS))
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         f_acts = pool.submit(garmin_core._call, client, "get_activities_by_date",
-                             trend_start.isoformat(), sun.isoformat())
+                             since.isoformat(), sun.isoformat())
         # Lee lo que sigue agendado en la semana (y lo guarda en plan_history).
         f_plan = pool.submit(garmin_core.planned_workouts, mon.isoformat(), 7, client=client)
         f_rec = [pool.submit(_recovery_day, client, d) for d in days]
@@ -133,7 +118,7 @@ def week_review(week: Optional[str] = None, *, client: Any = None) -> dict:
         week_acts = [a for a in acts if mon.isoformat() <= _day(a) <= sun.isoformat()]
         week_acts.sort(key=lambda a: a.get("startTimeLocal") or "")
         f_fb = {
-            a["activityId"]: pool.submit(_feedback, client, a["activityId"])
+            a["activityId"]: pool.submit(garmin_core.activity_feedback, client, a["activityId"], _day(a))
             for a in week_acts if a.get("workoutId") or _is_run(a)
         }
         f_str = {
@@ -173,7 +158,7 @@ def week_review(week: Optional[str] = None, *, client: Any = None) -> dict:
     # --- Agendadas que siguen en el calendario ------------------------------
     missed, pending = [], []
     for w in plan.get("workouts", []):
-        item = {k: w.get(k) for k in ("date", "title", "est_distance_km", "est_duration_min", "steps")}
+        item = {k: w.get(k) for k in ("date", "weekday", "title", "est_distance_km", "est_duration_min", "steps")}
         if (w.get("date") or "") < today.isoformat():
             # ¿La hizo otro día sin vincularla? Extras de ese día o de los vecinos.
             wd = date.fromisoformat(w["date"])
@@ -214,6 +199,12 @@ def week_review(week: Optional[str] = None, *, client: Any = None) -> dict:
     planned_km_known = [x["planned_km"] for x in done if x.get("planned_km")] + \
         [x["est_distance_km"] for x in missed + pending if x.get("est_distance_km")]
 
+    runs = long_run.runs(acts)
+    jumps = []
+    for r in runs:
+        if mon <= r["day"] <= sun and (w := long_run.jump(runs, r["day"], r["km"], r["min"])):
+            jumps.append({"date": r["day"].isoformat(), **w})
+
     return {
         "week": {
             "from": mon.isoformat(),
@@ -238,6 +229,7 @@ def week_review(week: Optional[str] = None, *, client: Any = None) -> dict:
         "extra_activities": extras,
         "totals": totals(week_acts),
         "previous_weeks": trend,
+        "long_run_warnings": jumps,
         "recovery": {
             "days": recovery,
             "avg_sleep_h": _avg([r.get("sleep_h") for r in recovery]),

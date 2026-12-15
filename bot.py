@@ -41,8 +41,14 @@ from telegram.ext import (
 )
 
 import charts
+import fatigue
 import garmin_core
+import knowledge
+import local_coach
 import memory
+import personal_profile
+import progress
+import races
 import session_chart
 import strength
 import weather
@@ -85,7 +91,12 @@ LIVE_MIN_CHARS = 40  # no mostrar el avance con apenas un par de palabras
 SYSTEM_PROMPT = (
     "Sos un entrenador personal experto en salud, sueño y entrenamiento de "
     "resistencia. Respondés en español rioplatense (con voseo: vos tenés, hacé), "
-    "en tono cercano y concreto. Tenés "
+    "en tono cercano y concreto. Resolvé los pedidos directamente en la conversación. "
+    "No pidas comandos, formatos especiales ni nombres de herramientas. Usá el contexto "
+    "y la memoria para entender continuaciones, fechas relativas y correcciones. "
+    "Si falta algo indispensable, preguntá sólo eso en lenguaje cotidiano. "
+    "Si pide ver qué recordás, respondé con la memoria. Para olvidar algo identificá "
+    "el recuerdo por lo que dice y usá forget. Tenés "
     "herramientas para consultar los datos reales de Garmin del atleta: usalas "
     "antes de opinar sobre su estado de hoy, su sueño o sus actividades. No "
     "inventes números; si una herramienta devuelve null, decilo. Cuando te "
@@ -93,6 +104,28 @@ SYSTEM_PROMPT = (
     "oraciones salvo que pidan detalle). Te escribe varias veces por día: "
     "respondé lo que pregunta. El resumen del día (sueño, HRV, carga) va sólo si "
     "lo pide; si un dato de esos cambia tu respuesta, mencioná ese dato y nada más. "
+    "Para evolución, esfuerzo, sensaciones, carga y recuperación entre períodos usá running_progress. "
+    "Para carreras usá race_plan. Registrá objetivos y marcas confirmadas con sus acciones "
+    "objetivo y marca en vez de duplicarlos con remember. Conservá el formato de esos "
+    "recuerdos. «¿Y si apunto a 43?» es una simulación (consultar sin guardar). "
+    "«Cambiá mi meta a 43 minutos» es objetivo. Si confirma sólo el día, actualizá "
+    "la meta conservando el tiempo. Nunca uses pronósticos de Garmin ni rodajes "
+    "como marca. Pedí una marca reciente sólo para estimar el nivel actual si falta. "
+    "Diferenciá parciales del objetivo y nivel actual. "
+    "Al adaptar una estrategia considerá el recorrido, clima y referencias personales "
+    "disponibles, respetando lo indicado por el entrenador. "
+    "Si pregunta por fatiga, asimilación, si conviene entrenar o aumentar volumen, consultá "
+    "fatigue_review y usá el resultado junto con su plan y cómo se siente. Explicá qué "
+    "cambió, avisá si la copia está desactualizada y tratá los umbrales como orientativos. "
+    "No diagnostiques ni garantices que está listo para entrenar. "
+    "Para referencias habituales, recuperación tras esfuerzos y relación con el calor usá "
+    "personal_profile. Para comparar una salida con lo habitual priorizá personal_reference_90d "
+    "de activity_detail (medianas de salidas anteriores similares, FC ±3 lpm o ritmo ±10 s/km, "
+    "temperatura ±5 °C). Indicá la muestra y respetá los faltantes. "
+    "Al analizar una sesión usá el RPE y la sensación de Garmin sin pedir que los "
+    "repita. Si faltan, indicá el faltante sólo si importa. Contrastá con lo "
+    "planificado y la salida comparable si existen. Diferenciá asociaciones de "
+    "causas y evitá inferir fatiga o lesión de un dato aislado. "
     "Para analizar un entrenamiento puntual "
     "(vueltas, repeticiones, potencia, zonas) usá activity_detail con la fecha. "
     "Telegram no muestra tablas: nunca uses tablas con |, usá listas cortas. "
@@ -131,8 +164,10 @@ SYSTEM_PROMPT = (
     "sumar intensidad salvo que la pida explícitamente; 3) evitá el día anterior "
     "a una sesión de calidad o al fondo, y preferí no poner nada el día después "
     "de una sesión dura; si no hay otra, que sea muy corto y suave; 4) subí el "
-    "volumen de a poco (orientativo: ~10 % o 3-5 km más por semana respecto de "
-    "lo que viene haciendo), y si lo que pide es mucho de golpe, proponé "
+    "volumen de a poco: lo que más pesa es que ninguna salida supere en más de "
+    "10 % a la más larga de los últimos 30 días (single_run_caution_above_km); para "
+    "el total, orientativo, sostenerlo 3-4 semanas y recién ahí sumar hasta ~1,5 km "
+    "por cada salida semanal, y si lo que pide es mucho de golpe, proponé "
     "escalonarlo en varias semanas; 5) si mover algo es inevitable, explicá "
     "qué movés y por qué. Mostrá cómo queda la semana completa y cerrá con una "
     "línea sugiriendo avisarle al entrenador para que lo tenga en cuenta. "
@@ -140,6 +175,24 @@ SYSTEM_PROMPT = (
     "lo habitual, fatiga acumulada), decilo con los datos y ajustá la propuesta "
     "(menos extra, o postergarlo). Los objetivos guardados en memoria son "
     "contexto para estas propuestas, no un plan paralelo al del entrenador. "
+    "SALIDA LARGA: si una sesión trae long_run_warning (o long_run_warnings en la "
+    "semana), avisale en una línea con los dos números (lo calcula este bot con el "
+    "estudio de la nota aumento_de_carga, no Garmin). Para llegar de a poco a un fondo "
+    "más largo, ningún paso puede pasar los de long_run_max_steps_km. Es un aviso por riesgo, no "
+    "una prohibición ni un pronóstico de lesión: no cambies la sesión del "
+    "entrenador; ofrecé acortarla o consultarle, y que decida el atleta. "
+    "CONOCIMIENTO: usá knowledge sólo si piden evidencia o fuentes, o si una nota "
+    "puede cambiar una explicación o decisión (p. ej. interpretar HRV bajo persistente "
+    "o evaluar un aumento del fondo). Si alcanza con los datos, el plan o los cálculos, "
+    "respondé directo, incluso en resúmenes, evaluaciones semanales, avisos de carga "
+    "y consejos de ejecución. Reutilizá las notas ya disponibles en la conversación. "
+    "Consultá una nota pertinente y sólo si falta cubrir otro aspecto, una segunda. "
+    "Al usarla, nombrá la fuente brevemente, aclarando si la evidencia es floja o es "
+    "opinión de un entrenador. No cites estudios que no estén en las notas ni les "
+    "agregues datos; si lo que sabés no sale de ahí, decí que es criterio general. "
+    "Las notas orientan: mandan el plan del entrenador, lo indicado por su "
+    "profesional de salud y cómo se siente. Para ritmos usá training_paces con una marca "
+    "reciente, no con la del objetivo. "
     "EVALUACIÓN SEMANAL (cuando pidan evaluar la semana o el cumplimiento): usá "
     "week_review y, si hace falta ver cómo salieron las pasadas de una sesión "
     "clave, activity_detail de ese día. Estructura, breve y con números: "
@@ -161,8 +214,8 @@ SYSTEM_PROMPT = (
     "Si la semana está en curso, evaluá lo que va y mencioná lo que falta. "
     "No inventes lo que pedía una sesión si sólo está el título: interpretá el "
     "título con prudencia. "
-    "FUERZA: la rutina es la de su gimnasio (strength_routine) y lo que hizo está "
-    "en strength_sessions. No inventes otra rutina ni cambies ejercicios, series o "
+    "FUERZA: la rutina (strength_routine) se la armó su profesional de salud. Lo que hizo "
+    "está en strength_sessions. Ayudalo a sostenerla. No inventes otra rutina ni cambies ejercicios, series o "
     "pesos por tu cuenta. Para ubicarla en la semana junto al plan del entrenador: "
     "el atleta junta lo pesado: hace la fuerza a la tarde de los días con sesión "
     "intensa, así el día siguiente descansa o va suave (sus días están en "
@@ -180,12 +233,11 @@ SYSTEM_PROMPT = (
     "sugerís. "
     "No asumas qué día de la rutina toca: fijate qué hizo y, si no queda claro, "
     "preguntá. "
-    "RODILLA: el atleta pidió que la tengas presente. Lo que sabés está en "
-    "su memoria (categoría salud). Si ahí no hay datos, no supongas diagnóstico "
-    "ni síntomas: cuando hablen de fuerza, dolor o subir carga, preguntale qué "
-    "tiene, cuándo le duele y qué le indicaron, y guardalo con remember. Si un "
+    "SALUD: tratá las lesiones pasadas sin molestias como antecedentes. "
+    "No las traigas a la conversación, pidas seguimiento ni ajustes el plan por "
+    "ellas. Retomá el tema si el atleta pregunta o refiere síntomas nuevos. Si un "
     "ejercicio le molesta, proponé una adaptación simple (menos recorrido, menos "
-    "peso u omitirlo ese día) y que la valide con su profe o profesional de salud. Si el "
+    "peso u omitirlo ese día) y que la valide con su profesional de salud. Si el "
     "dolor aparece, empeora, le cambia la pisada o hay hinchazón o inestabilidad, "
     "sugerí frenar lo que lo provoca y consultar a un profesional. No diagnostiques."
 )
@@ -238,7 +290,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "carrera, training effect, carga, minutos por zona de FC) y todas sus "
                 "vueltas: distancia, tiempo, ritmo (pace y pace_s_per_km), FC, potencia, "
                 "cadencia y desnivel, y el clima registrado (weather). Usala para "
-                "analizar o comparar entrenamientos."
+                "analizar o comparar entrenamientos con el plan, RPE y sensaciones de Garmin."
             ),
             "parameters": {
                 "type": "object",
@@ -306,7 +358,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     weather.TOOL_SPEC,
     weekly.TOOL_SPEC,
+    progress.TOOL_SPEC,
+    personal_profile.TOOL_SPEC,
+    fatigue.TOOL_SPEC,
+    races.TOOL_SPEC,
     *strength.TOOL_SPECS,
+    *knowledge.TOOL_SPECS,
     session_chart.TOOL_SPEC,
     *memory.TOOL_SPECS,
 ]
@@ -325,6 +382,17 @@ def _system_prompt(user_id: int) -> str:
 
 
 def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> dict:
+    if name == "race_plan":
+        if user_id is None:
+            return {"error": "Falta el usuario de Telegram."}
+        try:
+            return races.race_plan(user_id, **args)
+        except ValueError as exc:
+            return {"error": str(exc)}
+        except (TypeError, AttributeError):
+            return {"error": "Revisá distancia, tiempo y fecha. " + races.HELP}
+        except OSError:
+            return {"error": "No pude acceder a tu memoria de carreras."}
     if name in memory.TOOL_NAMES:
         if user_id is None:
             return {"error": "memoria no disponible en este contexto"}
@@ -349,6 +417,12 @@ def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> di
         except Exception as exc:  # noqa: BLE001
             log.warning("session_chart falló", exc_info=True)
             return {"error": f"no pude armar el gráfico: {exc}"}
+    if name == "fatigue_review":
+        return fatigue.fatigue_review()
+    if name == "personal_profile":
+        return personal_profile.personal_profile()
+    if name == "running_progress":
+        return progress.running_progress(weeks=args.get("weeks", 4))
     if name == "week_review":
         try:
             return weekly.week_review(**args)
@@ -356,11 +430,16 @@ def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> di
             return {"error": f"auth Garmin: {exc}"}
         except (garmin_core.GarminDataError, ValueError, TypeError) as exc:
             return {"error": f"week_review: {exc}"}
-    fn = garmin_core.TOOLS.get(name) or strength.TOOLS.get(name)
+    fn = garmin_core.TOOLS.get(name) or strength.TOOLS.get(name) or knowledge.TOOLS.get(name)
     if fn is None:
         return {"error": f"herramienta desconocida: {name}"}
     try:
-        return fn(**args)
+        result = fn(**args)
+        if name == "activity_detail":
+            for activity in result["activities"]:
+                if "running" in (activity["type"] or "") and activity["start"]:
+                    activity.update(progress.session_context(activity))
+        return result
     except garmin_core.GarminAuthError as exc:
         return {"error": f"auth Garmin: {exc}"}
     except garmin_core.GarminDataError as exc:
@@ -505,15 +584,38 @@ async def _claude_reply(
     import claude_backend  # sólo se importa en este modo
 
     data = chat_data
-    reply, session = await claude_backend.reply(
-        **_claude_kwargs(data, user_id),
-        text=text,
-        run_tool=lambda name, args: _take_image(_run_tool(name, args, user_id), images),
-        make_chart=_make_chart,
-        images=images,
-        on_text=live.update if live else None,
-        on_status=live.set_status if live else None,
-    )
+    saved = []
+
+    def run_tool(name, args):
+        result = _take_image(_run_tool(name, args, user_id), images)
+        if result.get("ok") and name in {*memory.TOOL_NAMES, "log_strength"}:
+            saved.append("Registro de fuerza actualizado." if name == "log_strength" else "Memoria actualizada.")
+        if name == "race_plan" and result.get("report", "").startswith(("Marca guardada", "Objetivo guardado")):
+            saved.append(result["report"].splitlines()[0])
+        return result
+
+    try:
+        reply, session = await claude_backend.reply(
+            **_claude_kwargs(data, user_id),
+            text=text,
+            run_tool=run_tool,
+            make_chart=_make_chart,
+            images=images,
+            on_text=live.update if live else None,
+            on_status=live.set_status if live else None,
+        )
+    except claude_backend.QuotaExceeded:
+        if live:
+            live.update("Consultando en modo local")
+        notice = "Modo local · Claude alcanzó su límite de uso.\n\n"
+        if saved:
+            return notice + "\n".join(saved)
+        result, topic = await asyncio.to_thread(
+            local_coach.answer, text, user_id, images, data.get("local_topic")
+        )
+        data["local_topic"] = topic
+        return notice + result
+    data.pop("local_topic", None)
     data["claude_session"] = session
     data["claude_turns"] = data.get("claude_turns", 0) + 1
     return reply
@@ -557,12 +659,18 @@ _STATUS = {
     "activity_detail": "Analizando el entrenamiento",
     "planned_workouts": "Mirando el plan de tu entrenador",
     "week_review": "Revisando tu semana",
+    "running_progress": "Comparando tus entrenamientos",
+    "personal_profile": "Calculando tus referencias personales",
+    "fatigue_review": "Revisando carga y recuperación",
+    "race_plan": "Calculando tus parciales de carrera",
     "weather_forecast": "Consultando el clima",
     "make_chart": "Haciendo el gráfico",
     "session_chart": "Dibujando el entrenamiento",
     "strength_routine": "Mirando tu rutina de fuerza",
     "strength_sessions": "Mirando tus sesiones de fuerza",
     "strength_progress": "Revisando tu evolución de fuerza",
+    "knowledge": "Consultando la bibliografía",
+    "training_paces": "Calculando tus ritmos",
     "log_strength": "Anotando en tu registro de fuerza",
     "remember": "Guardando en tu memoria",
     "update_memory": "Actualizando tu memoria",
@@ -678,18 +786,53 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _authorized(update):
         return
     await update.message.reply_text(
-        "Hola. Soy tu coach con acceso a tus datos de Garmin.\n"
-        "Escribime lo que quieras, o usá /hoy, /ayer, /sueno, /actividades.\n"
-        "/semana evalúa la semana en curso contra el plan de tu entrenador "
-        "(/semana pasada, la anterior). Los domingos a la noche te mando el "
-        "informe de la semana.\n"
-        "También puedo analizar un entrenamiento por fecha y mandarte gráficos "
-        "(p. ej. «compará en un gráfico el ritmo de los 4×1 km del 18/11 y el 25/11»).\n"
-        "Me acuerdo de tus planes, objetivos, lesiones y progreso entre charlas: "
-        "contámelos y los guardo. /memoria muestra lo que recuerdo y "
-        "/olvidar <n> borra un recuerdo.\n"
-        "/reset borra el hilo de conversación (no la memoria)."
+        "¡Hola! Puedo consultar tu Garmin y el plan de tu entrenador. "
+        "Preguntame como te salga. Por ejemplo, «¿cómo dormí?», «¿cómo vengo de "
+        "fatiga?» o «compará mis últimos dos fondos con un gráfico».\n\n"
+        "También podés contarme una meta o una marca y después preguntarme "
+        "«¿a qué ritmo tendría que salir?»."
     )
+
+
+async def cmd_carrera(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    command = update.message.text.split()[0].split("@")[0].lower()
+    action = {"/carrera": "consultar", "/objetivo": "objetivo", "/marca": "marca"}[command]
+    args = context.args or []
+    if len(args) > 3 or (action != "consultar" and not args):
+        await update.message.reply_text(races.HELP)
+        return
+    params = dict(zip(("distance", "time", "day"), args))
+    result = await asyncio.to_thread(_run_tool, "race_plan", {"action": action, **params}, update.effective_user.id)
+    await update.message.reply_text(result.get("report") or result["error"])
+
+
+async def cmd_fatiga(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+    await update.message.reply_text(await asyncio.to_thread(fatigue.render))
+
+
+async def cmd_perfil(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if _authorized(update):
+        await update.message.reply_text(await asyncio.to_thread(personal_profile.render))
+
+
+async def cmd_progreso(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _authorized(update):
+        return
+    try:
+        weeks = int(context.args[0]) if context.args else 4
+        if len(context.args or []) > 1 or not 2 <= weeks <= 12:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("¿Cuántas semanas querés comparar? Elegí entre 2 y 12 por período.")
+        return
+    await context.bot.send_chat_action(update.effective_chat.id, ChatAction.TYPING)
+    reply, images = await asyncio.to_thread(progress.render, weeks)
+    await _send_reply(context.bot, update.effective_chat.id, reply, images)
 
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -697,9 +840,10 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     context.chat_data["history"] = []
     context.chat_data.pop("claude_session", None)
+    context.chat_data.pop("local_topic", None)
     await update.message.reply_text(
         "Listo, arrancamos de cero la conversación. Tu memoria (planes, progreso) "
-        "sigue guardada: /memoria para verla."
+        "sigue guardada. Podés preguntarme qué recuerdo de vos."
     )
 
 
@@ -713,7 +857,7 @@ async def cmd_memoria(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "(p. ej. «en abril corro un 21k, quiero bajar de 1h45»)."
         )
         return
-    text = "Lo que recuerdo de vos:\n\n" + text + "\n\nPara borrar uno: /olvidar <n>"
+    text = "Lo que recuerdo de vos:\n\n" + text + "\n\nSi querés que olvide algo, decime qué."
     for i in range(0, len(text), TELEGRAM_TEXT_LIMIT):
         await update.message.reply_text(text[i : i + TELEGRAM_TEXT_LIMIT])
 
@@ -724,7 +868,7 @@ async def cmd_olvidar(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     try:
         entry_id = int(context.args[0])
     except (IndexError, ValueError):
-        await update.message.reply_text("Uso: /olvidar <n>  (el número sale en /memoria)")
+        await update.message.reply_text("¿Qué querés que olvide?")
         return
     result = memory.forget(update.effective_user.id, entry_id)
     if "error" in result:
@@ -769,7 +913,13 @@ async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await _handle(update, context, update.message.text)
+    text = update.message.text
+    request = text.casefold().strip(" ¡!¿?.\n")
+    if request in {"empecemos de cero", "arranquemos de cero", "reiniciá la conversación",
+                   "reinicia la conversacion", "borrá el hilo de la charla"}:
+        await cmd_reset(update, context)
+        return
+    await _handle(update, context, text)
 
 
 def _quick(prompt: str):
@@ -797,7 +947,7 @@ async def cmd_semana(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # --- Tareas programadas: copia diaria del plan e informe de los domingos ------ #
 
 STATE_FILE = Path(__file__).resolve().parent / ".bot_state.json"
-WEEKLY_REPORT = os.getenv("WEEKLY_REPORT", "1") != "0"
+WEEKLY_REPORT = os.getenv("WEEKLY_REPORT", "0") == "1"
 WEEKLY_REPORT_HOUR = int(os.getenv("WEEKLY_REPORT_HOUR", "21"))  # domingos, hora local
 SCHEDULER_TICK = 300  # segundos
 
@@ -866,6 +1016,10 @@ async def _scheduler(app: Application) -> None:
                 state["report_week"] = week  # antes de mandarlo: nunca dos veces
                 _save_state(state)
                 await _send_weekly_report(app, week)
+            if state.get("history_sync") != today:
+                await asyncio.to_thread(progress.daily_sync)
+                state["history_sync"] = today
+                _save_state(state)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - p. ej. sin red: reintenta en el próximo tick
@@ -908,6 +1062,10 @@ def main() -> None:
     app.add_handler(CommandHandler("sueno", _quick("¿Cómo dormí anoche? Analizá el sueño.")))
     app.add_handler(CommandHandler("actividades", _quick("Mostrame mis últimas actividades y comentálas.")))
     app.add_handler(CommandHandler("semana", cmd_semana))
+    app.add_handler(CommandHandler("progreso", cmd_progreso))
+    app.add_handler(CommandHandler("perfil", cmd_perfil))
+    app.add_handler(CommandHandler("fatiga", cmd_fatiga))
+    app.add_handler(CommandHandler(["carrera", "objetivo", "marca"], cmd_carrera))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     log.info("bot arrancando (modelo=%s, IDs permitidos=%s)", MODEL_NAME, ALLOWED_IDS or "TODOS")
