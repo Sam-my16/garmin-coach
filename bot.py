@@ -23,7 +23,6 @@ import re
 import sys
 import time
 from datetime import date, datetime, timedelta
-from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -44,6 +43,7 @@ from telegram.ext import (
 import charts
 import garmin_core
 import memory
+import session_chart
 import strength
 import weather
 import weekly
@@ -95,7 +95,11 @@ SYSTEM_PROMPT = (
     "lo pide; si un dato de esos cambia tu respuesta, mencioná ese dato y nada más. "
     "Para analizar un entrenamiento puntual "
     "(vueltas, repeticiones, potencia, zonas) usá activity_detail con la fecha. "
-    "Si piden un gráfico o una comparación visual, usá make_chart con los "
+    "Telegram no muestra tablas: nunca uses tablas con |, usá listas cortas. "
+    "Si mandás un gráfico, no repitas sus números uno por uno: contá la conclusión "
+    "y lo que el gráfico no muestra. "
+    "Si piden ver o graficar una carrera, o cómo sostuvo el ritmo en las series, "
+    "usá session_chart. Para comparar fechas o ver una evolución, usá make_chart con los "
     "valores tal como vienen de las herramientas (para ritmo, pace_s_per_km y "
     "y_format='pace'); el gráfico le llega al usuario como imagen, así que en "
     "el texto comentá lo que muestra sin repetir todos los números. Para "
@@ -303,6 +307,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     weather.TOOL_SPEC,
     weekly.TOOL_SPEC,
     *strength.TOOL_SPECS,
+    session_chart.TOOL_SPEC,
     *memory.TOOL_SPECS,
 ]
 
@@ -336,6 +341,14 @@ def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> di
             return {"error": f"clima: no pude leer tu ubicación de Garmin ({exc})"}
         except TypeError as exc:
             return {"error": f"argumentos inválidos para {name}: {exc}"}
+    if name == "session_chart":
+        try:
+            return session_chart.session_chart(**args)  # con el PNG en "_image"
+        except garmin_core.GarminAuthError as exc:
+            return {"error": f"auth Garmin: {exc}"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("session_chart falló", exc_info=True)
+            return {"error": f"no pude armar el gráfico: {exc}"}
     if name == "week_review":
         try:
             return weekly.week_review(**args)
@@ -367,11 +380,28 @@ def _make_chart(args: dict[str, Any], images: list[bytes]) -> dict:
             kind=args.get("kind") or "line",
             y_label=args.get("y_label"),
             y_format=args.get("y_format") or "number",
+            subtitle=args.get("subtitle"),
+            reference=args.get("reference"),
         )
     except Exception as exc:  # noqa: BLE001 - devolvemos el error al LLM para que corrija
         return {"error": f"no pude armar el gráfico: {exc}"}
+    if png in images:
+        return {"error": "ese gráfico ya se lo mandaste: no lo repitas"}
     images.append(png)
     return {"ok": True, "chart_number": len(images), "note": "el gráfico se le envía al usuario como imagen"}
+
+
+def _take_image(result: dict, images: list[bytes]) -> dict:
+    """Pasa a `images` el PNG que trae un resultado; el modelo recibe sólo los datos."""
+    png = result.pop("_image", None)
+    if png is None:
+        return result
+    if png in images:
+        return {"error": "ese gráfico ya se lo mandaste: no lo repitas"}
+    if len(images) >= MAX_CHARTS:
+        return {"error": f"máximo {MAX_CHARTS} gráficos por respuesta"}
+    images.append(png)
+    return {**result, "sent": "el gráfico se le envía al usuario como imagen"}
 
 
 def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: int) -> str:
@@ -420,7 +450,7 @@ def _agent_reply(history: list[dict[str, Any]], images: list[bytes], user_id: in
             if tc.function.name == "make_chart":
                 result = _make_chart(args, images)
             else:
-                result = _run_tool(tc.function.name, args, user_id)
+                result = _take_image(_run_tool(tc.function.name, args, user_id), images)
             log.info("tool %s(%s) -> %s", tc.function.name, args, list(result))
             messages.append(
                 {
@@ -478,7 +508,7 @@ async def _claude_reply(
     reply, session = await claude_backend.reply(
         **_claude_kwargs(data, user_id),
         text=text,
-        run_tool=partial(_run_tool, user_id=user_id),
+        run_tool=lambda name, args: _take_image(_run_tool(name, args, user_id), images),
         make_chart=_make_chart,
         images=images,
         on_text=live.update if live else None,
@@ -529,6 +559,7 @@ _STATUS = {
     "week_review": "Revisando tu semana",
     "weather_forecast": "Consultando el clima",
     "make_chart": "Haciendo el gráfico",
+    "session_chart": "Dibujando el entrenamiento",
     "strength_routine": "Mirando tu rutina de fuerza",
     "strength_sessions": "Mirando tus sesiones de fuerza",
     "strength_progress": "Revisando tu evolución de fuerza",
