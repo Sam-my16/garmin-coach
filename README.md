@@ -72,6 +72,9 @@ Crea `garmin_tokens/`. Verificá que baja datos (que `sleep_score` no sea `null`
 
 ## Uso diario
 
+La [guía de prueba y estado actual](ESTADO.md) resume la configuración de Windows,
+qué probar en Telegram y cómo revisar las métricas privadas y las evaluaciones.
+
 ### Bot de Telegram
 
 Doble clic en **`start.bat`** (o `.venv\Scripts\python bot.py`). Mientras esa
@@ -101,9 +104,10 @@ una vez:
 powershell -ExecutionPolicy Bypass -File .\install_autostart.ps1
 ```
 
-Eso registra la tarea programada `GarminBot`. Si el bot se cae (p. ej. sin red
-al prender la PC) se relanza solo a los 30 s. Los logs quedan en `bot.log`.
-No abras `start.bat` a la vez: dos instancias chocan en Telegram.
+La tarea `GarminBot` arranca al iniciar sesión y funciona con la pantalla bloqueada.
+Windows vuelve a iniciarla cada dos minutos si el proceso se cerró. El bot reintenta
+la conexión si arranca sin Internet y reinicia el servicio tras 30 segundos si falla.
+Los logs quedan en `bot.log`. El archivo `data/bot.lock` evita dos instancias en Windows.
 
 #### Preparación de carreras
 
@@ -209,8 +213,8 @@ fecha de hoy, para calcular cuánto falta). Se guarda en `bot_memory.json`
 - `/olvidar <n>` borra un recuerdo (o pedíselo: "olvidate de lo del 10k").
 - `/reset` borra sólo el hilo de la charla, no la memoria.
 
-- Parar ahora: `Stop-ScheduledTask GarminBot` (y cerrar `pythonw.exe` si sigue)
-- Arrancar ahora: `Start-ScheduledTask GarminBot`
+- Para pausarlo, ejecutá `Disable-ScheduledTask GarminBot` y luego `Stop-ScheduledTask GarminBot`.
+- Para reanudarlo, ejecutá `Enable-ScheduledTask GarminBot` y luego `Start-ScheduledTask GarminBot`.
 - Quitar el autoarranque: `Unregister-ScheduledTask GarminBot -Confirm:$false`
 
 ### Claude Desktop (MCP por stdio — no necesita token ni servidor)

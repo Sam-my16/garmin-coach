@@ -16,6 +16,7 @@ Correr:  python bot.py
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -1093,18 +1094,48 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     log.info("bot arrancando (modelo=%s, IDs permitidos=%s)", MODEL_NAME, ALLOWED_IDS or "TODOS")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)
 
 
 def run_forever() -> None:
     """Corre el bot y lo relanza si se cae (p. ej. sin red al prender la PC)."""
+    if sys.platform == "win32":
+        import msvcrt
+
+        # El bloqueo se libera incluso si Windows termina el proceso abruptamente.
+        path = Path(__file__).resolve().parent / "data" / "bot.lock"
+        path.parent.mkdir(exist_ok=True)
+        lock = path.open("a+b")
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            lock.close()
+            if exc.errno != errno.EACCES:
+                raise
+            log.info("Ya hay una instancia de GarminBot en ejecución.")
+            return
+        with lock:
+            _run_polling_loop()
+    else:
+        _run_polling_loop()
+
+
+def _run_polling_loop() -> None:
     while True:
+        # run_polling cierra su bucle incluso si falla durante la conexión inicial.
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
         try:
             main()
             return  # salida normal (Ctrl-C): no relanzar
         except Exception:  # noqa: BLE001
             log.exception("el bot se cayó; reintento en 30 s")
-            time.sleep(30)
+        finally:
+            asyncio.set_event_loop(None)
+            if not loop.is_closed():
+                loop.close()
+        time.sleep(30)
 
 
 if __name__ == "__main__":
