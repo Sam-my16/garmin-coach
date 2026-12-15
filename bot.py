@@ -43,6 +43,7 @@ from telegram.ext import (
 import charts
 import garmin_core
 import memory
+import strength
 import weather
 import weekly
 
@@ -149,7 +150,34 @@ SYSTEM_PROMPT = (
     "pedido el atleta según los criterios de arriba. "
     "Si la semana está en curso, evaluá lo que va y mencioná lo que falta. "
     "No inventes lo que pedía una sesión si sólo está el título: interpretá el "
-    "título con prudencia."
+    "título con prudencia. "
+    "FUERZA: la rutina es la de su gimnasio (strength_routine) y lo que hizo está "
+    "en strength_sessions. No inventes otra rutina ni cambies ejercicios, series o "
+    "pesos por tu cuenta. Para ubicarla en la semana junto al plan del entrenador: "
+    "el atleta junta lo pesado: hace la fuerza a la tarde de los días con sesión "
+    "intensa, así el día siguiente descansa o va suave (sus días están en "
+    "strength_routine). Respetá ese criterio: no le propongas pasarla a los días "
+    "libres ni suaves por defecto, y evitá la víspera de una sesión de calidad o "
+    "del fondo. Si no entran los 3 días así, decilo y ofrecé la opción que menos "
+    "molesta. "
+    "REGISTRO DE FUERZA: cuando cuente qué hizo, anotalo con log_strength (no con "
+    "remember). Si no dijo si completó o qué tan exigente fue (1-10), anotá lo que "
+    "dijo y preguntáselo en una línea. Para decidir si sube de peso, usá "
+    "strength_progress y respetá su señal y su motivo: proponé subir sólo si dice "
+    "'subir', en 1 o 2 ejercicios por sesión y con el salto más chico; si dice "
+    "esperar, mantener, descargar o bajar, explicá por qué y qué tendría que pasar "
+    "para progresar. El peso nuevo se anota cuando lo haya usado, no cuando lo "
+    "sugerís. "
+    "No asumas qué día de la rutina toca: fijate qué hizo y, si no queda claro, "
+    "preguntá. "
+    "RODILLA: el atleta pidió que la tengas presente. Lo que sabés está en "
+    "su memoria (categoría salud). Si ahí no hay datos, no supongas diagnóstico "
+    "ni síntomas: cuando hablen de fuerza, dolor o subir carga, preguntale qué "
+    "tiene, cuándo le duele y qué le indicaron, y guardalo con remember. Si un "
+    "ejercicio le molesta, proponé una adaptación simple (menos recorrido, menos "
+    "peso u omitirlo ese día) y que la valide con su profe o profesional de salud. Si el "
+    "dolor aparece, empeora, le cambia la pisada o hay hinchazón o inestabilidad, "
+    "sugerí frenar lo que lo provoca y consultar a un profesional. No diagnostiques."
 )
 
 # --- Definición de tools para el LLM ------------------------------------------
@@ -268,6 +296,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     },
     weather.TOOL_SPEC,
     weekly.TOOL_SPEC,
+    *strength.TOOL_SPECS,
     *memory.TOOL_SPECS,
 ]
 
@@ -308,7 +337,7 @@ def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> di
             return {"error": f"auth Garmin: {exc}"}
         except (garmin_core.GarminDataError, ValueError, TypeError) as exc:
             return {"error": f"week_review: {exc}"}
-    fn = garmin_core.TOOLS.get(name)
+    fn = garmin_core.TOOLS.get(name) or strength.TOOLS.get(name)
     if fn is None:
         return {"error": f"herramienta desconocida: {name}"}
     try:
@@ -317,7 +346,7 @@ def _run_tool(name: str, args: dict[str, Any], user_id: int | None = None) -> di
         return {"error": f"auth Garmin: {exc}"}
     except garmin_core.GarminDataError as exc:
         return {"error": f"datos Garmin: {exc}"}
-    except TypeError as exc:
+    except (TypeError, ValueError) as exc:
         return {"error": f"argumentos inválidos para {name}: {exc}"}
 
 

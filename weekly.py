@@ -18,6 +18,7 @@ from typing import Any, Optional
 
 import garmin_core
 import plan_history
+import strength
 
 TREND_WEEKS = 4
 _FEEL = {0: "muy mal", 25: "mal", 50: "normal", 75: "bien", 100: "muy bien"}
@@ -135,6 +136,10 @@ def week_review(week: Optional[str] = None, *, client: Any = None) -> dict:
             a["activityId"]: pool.submit(_feedback, client, a["activityId"])
             for a in week_acts if a.get("workoutId") or _is_run(a)
         }
+        f_str = {
+            a["activityId"]: pool.submit(strength.exercises, client, a["activityId"])
+            for a in week_acts if strength.is_strength(a)
+        }
         plan = f_plan.result()
         recovery = [f.result() for f in f_rec]
         try:
@@ -142,12 +147,15 @@ def week_review(week: Optional[str] = None, *, client: Any = None) -> dict:
         except garmin_core.GarminDataError:
             hrv_now = {}
         feedback = {aid: f.result() for aid, f in f_fb.items()}
+        lifts = {aid: f.result() for aid, f in f_str.items()}
 
     # --- Sesiones del plan hechas, y extras --------------------------------
     done, extras = [], []
     for a in week_acts:
         s = _summary(a)
         s.update(feedback.get(a.get("activityId"), {}))
+        if a.get("activityId") in lifts:
+            s["exercises_detected"] = lifts[a["activityId"]]
         wid = a.get("workoutId")
         if wid:
             planned = plan_history.get(wid) or {}

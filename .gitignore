@@ -13,3 +13,6 @@ bot_memory.json
 plan_history.json
 .plan_history.*
 .bot_state.json
+strength_routine.json
+strength_log.md
+strength_log.tmp
