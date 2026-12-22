@@ -8,7 +8,7 @@
 $ErrorActionPreference = 'Stop'
 $dir = $PSScriptRoot
 $pythonw = Join-Path $dir '.venv\Scripts\pythonw.exe'
-if (-not (Test-Path $pythonw)) { throw "No existe $pythonw. Creá primero el .venv (ver README)." }
+if (-not (Test-Path $pythonw)) { throw "No existe $pythonw. Creá primero el .venv (ver README.es.md)." }
 
 $user = "$env:USERDOMAIN\$env:USERNAME"
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument '-u bot.py' -WorkingDirectory $dir

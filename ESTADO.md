@@ -1,7 +1,7 @@
 # Garmin Coach · Guía para los días de prueba
 
 Estado revisado el 15 de diciembre de 2026. Esta guía describe la instalación
-actual en Windows. Para instalar desde cero, seguí el [README](README.md).
+actual en Windows. Para instalar desde cero, seguí el [README](README.es.md).
 
 ## Cómo usarlo
 
