@@ -48,13 +48,14 @@ def _activity(a):
     }
 
 
-def _refresh(db, start, today):
+def _refresh(db, start, today, force=False):
     # La cobertura incluye días sin salidas. Una descarga incompleta nunca la amplía.
     previous = history.read(db, "sync", date.min, date.max).get("activities")
     since = start
     if previous and previous["start"] <= str(start) and previous["end"] <= str(today):
         last = date.fromisoformat(previous["end"])
-        if datetime.now() - datetime.fromisoformat(previous["updated"]) < timedelta(minutes=10) and last == today:
+        fresh = datetime.now() - datetime.fromisoformat(previous["updated"]) < timedelta(minutes=10)
+        if fresh and last == today and not force:
             return previous
         since = max(start, last - 2 * DAY)
     raw = garmin_core._call(garmin_core.get_client(), "get_activities_by_date", str(since), str(today))
@@ -153,10 +154,10 @@ def sync_nights(limit=5):
             break
 
 
-def daily_sync():
+def daily_sync(force=False):
     today = date.today()
     with _lock, history.database() as db:
-        _refresh(db, today - PROFILE_DAYS * DAY, today)
+        _refresh(db, today - PROFILE_DAYS * DAY, today, force)
         plans = plan_history._load()
         history.write(db, "plan", [(key, item.get("date"), item) for key, item in plans.items()])
         rows = strength._read_log()

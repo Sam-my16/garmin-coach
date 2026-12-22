@@ -27,6 +27,45 @@ desactivado el envío semanal del domingo.
 Para conservar el contexto, seguí en el mismo chat. «Arranquemos de cero»
 reinicia el hilo y conserva los recuerdos guardados.
 
+## Panel visual
+
+Abrí `data/panel.html` con doble clic. El bot lo regenera cada tres horas mientras
+está activo. Para actualizarlo en el momento, ejecutá este comando.
+
+```powershell
+.\.venv\Scripts\python.exe panel.py --actualizar
+```
+
+La página lee un archivo local, no consulta Garmin al abrirse. Si la PC estuvo
+apagada, se actualiza cuando vuelve a arrancar el bot. El esfuerzo, la sensación y
+el comentario de cada sesión se toman de lo que cargues en Garmin.
+
+### Botón de actualizar y teléfono
+
+Con el bot activo, el panel también está en `http://localhost:8770`. Ahí aparece el
+botón con una flecha circular, que consulta Garmin en el momento. Varios toques dentro de un
+minuto comparten una consulta. El archivo abierto con doble clic no tiene el botón.
+
+El servidor escucha solo dentro de la PC. Para entrar desde el teléfono, instalá
+[Tailscale](https://tailscale.com/download) en ambos con la misma cuenta y ejecutá una
+vez este comando. La dirección `https://….ts.net` que muestra es la del teléfono.
+
+```powershell
+tailscale serve --bg 8770
+```
+
+No uses `tailscale funnel`: dejaría el panel público, sin contraseña. La PC tiene que
+estar prendida y despierta.
+
+### Widget del iPhone
+
+Muestra las sesiones de la semana. Lee `/semana.json` de esta PC por Tailscale, así
+que necesita la PC prendida, el bot activo y Tailscale conectado en el teléfono.
+
+Hay dos versiones, ambas fuera de Git. `data/widget-scriptable/Semana.js` funciona con
+la app gratuita Scriptable y no necesita Claude. `data/widget-semana` funciona dentro
+de la app de Claude.
+
 ## Si se agota el cupo de Claude
 
 El bot avisa que entró en modo local. Python puede resolver consultas habituales

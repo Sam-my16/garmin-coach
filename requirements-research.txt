@@ -1,0 +1,2 @@
+# Copia cifrada del panel (panel.py --cifrar)
+cryptography==50.0.1

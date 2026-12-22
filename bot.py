@@ -48,6 +48,7 @@ import garmin_core
 import knowledge
 import local_coach
 import memory
+import panel
 import personal_profile
 import progress
 import races
@@ -981,6 +982,7 @@ STATE_FILE = Path(__file__).resolve().parent / ".bot_state.json"
 WEEKLY_REPORT = os.getenv("WEEKLY_REPORT", "0") == "1"
 WEEKLY_REPORT_HOUR = int(os.getenv("WEEKLY_REPORT_HOUR", "21"))  # domingos, hora local
 SCHEDULER_TICK = 300  # segundos
+PANEL_HOURS = 3  # cada cuánto se regenera data/panel.html
 
 
 def _load_state() -> dict[str, Any]:
@@ -1051,6 +1053,11 @@ async def _scheduler(app: Application) -> None:
                 await asyncio.to_thread(progress.daily_sync)
                 state["history_sync"] = today
                 _save_state(state)
+            if time.time() - state.get("panel_update", 0) >= PANEL_HOURS * 3600:
+                await asyncio.to_thread(panel.update)
+                state["panel_update"] = time.time()
+                _save_state(state)
+                log.info("panel actualizado")
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - p. ej. sin red: reintenta en el próximo tick
@@ -1076,6 +1083,10 @@ def main() -> None:
         log.warning("TELEGRAM_ALLOWED_IDS vacío: el bot responde a CUALQUIERA.")
 
     async def _post_init(app: Application) -> None:
+        try:
+            panel.serve()
+        except OSError:
+            log.warning("no pude abrir el panel en el puerto %s", panel.PORT, exc_info=True)
         app.bot_data["scheduler"] = asyncio.create_task(_scheduler(app), name="scheduler")
 
     async def _post_shutdown(app: Application) -> None:

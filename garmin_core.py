@@ -337,7 +337,8 @@ FEEL = {0: "muy mal", 25: "mal", 50: "normal", 75: "bien", 100: "muy bien"}
 def activity_feedback(client: Garmin, activity_id: Any, day: str) -> dict:
     """La API da el esfuerzo en décimas y la sensación en cinco categorías."""
     try:
-        summary = _call(client, "get_activity", activity_id).get("summaryDTO")
+        activity = _call(client, "get_activity", activity_id)
+        summary = activity.get("summaryDTO")
     except (GarminDataError, AttributeError):
         return {}
     if not isinstance(summary, dict) or not summary:
@@ -351,6 +352,8 @@ def activity_feedback(client: Garmin, activity_id: Any, day: str) -> dict:
         result["feel"] = FEEL[feel]
     if summary.get("directWorkoutComplianceScore") is not None:
         result["garmin_compliance"] = summary["directWorkoutComplianceScore"]
+    if isinstance(activity.get("description"), str) and activity["description"].strip():
+        result["note"] = activity["description"].strip()
     training_history.archive("feedback", [(activity_id, day, result)])
     return result
 
