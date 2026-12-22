@@ -18,10 +18,38 @@ Acceso a tus datos de Garmin Connect mientras tu PC está encendida:
   la misma PC) o se expone por HTTP a otras máquinas/ChatGPT.
 - **`garmin_core.py`** — núcleo: wrapper de Garmin + persistencia de token.
 - **`charts.py`** — gráficos PNG (matplotlib) que el bot manda por Telegram.
+- **`panel.py`** — [panel visual](#panel-visual) con tu descanso, entrenamientos y plan.
 - **`main.py`** — uso rápido por consola (resumen del día + consejo).
 - **`start.bat`** — doble clic para arrancar el bot.
 - **`run.py`**, **`Dockerfile`**, **`fly.toml`** — sólo si algún día lo querés en
   la nube (ver el final).
+
+## Panel visual
+
+Una página para ver de un vistazo el descanso, los entrenamientos y el plan.
+Las capturas usan un **atleta ficticio**: ningún dato corresponde a una persona real.
+
+![Inicio del panel: descanso, kilómetros de la semana, última salida, próxima carrera y carga semanal](docs/img/panel-inicio.jpg)
+
+| Salud | Entrenamientos |
+| --- | --- |
+| ![Salud: sueño, HRV nocturna, puntuación de sueño y FC en reposo](docs/img/panel-salud.jpg) | ![Entrenamientos: lista de sesiones y detalle de la elegida](docs/img/panel-entrenamientos.jpg) |
+
+| Plan | Celular |
+| --- | --- |
+| ![Plan: camino a la próxima carrera, sesiones de la semana y kilómetros por semana](docs/img/panel-plan.jpg) | <img src="docs/img/panel-movil.jpg" alt="Inicio del panel en una pantalla angosta" width="260"> |
+
+Para probarlo sin cuenta de Garmin, cloná el repo y abrí `docs/index.html` en el navegador.
+
+Con el bot activo, tu panel está en `http://localhost:8770` y se regenera cada tres
+horas. También podés actualizarlo a mano y abrir `data/panel.html`:
+
+```powershell
+.venv\Scripts\python panel.py --actualizar
+```
+
+Tus datos quedan en `data/`, fuera de Git. La [guía de uso](ESTADO.md#panel-visual)
+explica cómo verlo desde el teléfono.
 
 ## Tools disponibles
 
