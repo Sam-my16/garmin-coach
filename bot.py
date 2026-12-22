@@ -32,7 +32,7 @@ from dotenv import load_dotenv
 from litellm import completion
 from telegram import Update
 from telegram.constants import ChatAction
-from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -612,12 +612,18 @@ async def _claude_reply(
             on_text=live.update if live else None,
             on_status=live.set_status if live else None,
         )
-    except claude_backend.QuotaExceeded:
+    except (claude_backend.QuotaExceeded, claude_backend.AuthExpired) as exc:
         metrics.mode = "local"
         metrics.first_text_ms = None
         if live:
             live.update("Consultando en modo local")
-        notice = "Modo local · Claude alcanzó su límite de uso.\n\n"
+        if isinstance(exc, claude_backend.AuthExpired):
+            notice = (
+                "Modo local · Venció el inicio de sesión de Claude. "
+                "Para renovarlo, en la PC ejecutá «claude auth login».\n\n"
+            )
+        else:
+            notice = "Modo local · Claude alcanzó su límite de uso.\n\n"
         if saved:
             return notice + "\n".join(saved)
         result, topic = await asyncio.to_thread(
@@ -1052,6 +1058,16 @@ async def _scheduler(app: Application) -> None:
         await asyncio.sleep(SCHEDULER_TICK)
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    exc = context.error
+    # Sin update viene del polling, que ya reintenta solo (p. ej. PC sin red).
+    # BadRequest hereda de NetworkError, pero no es un corte de red.
+    if update is None and isinstance(exc, NetworkError) and not isinstance(exc, BadRequest):
+        log.warning("sin conexión con Telegram, reintento: %s", exc)
+    else:
+        log.error("error atendiendo Telegram", exc_info=exc)
+
+
 def main() -> None:
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
@@ -1092,6 +1108,8 @@ def main() -> None:
     app.add_handler(CommandHandler("fatiga", cmd_fatiga))
     app.add_handler(CommandHandler(["carrera", "objetivo", "marca"], cmd_carrera))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+
+    app.add_error_handler(on_error)
 
     log.info("bot arrancando (modelo=%s, IDs permitidos=%s)", MODEL_NAME, ALLOWED_IDS or "TODOS")
     app.run_polling(allowed_updates=Update.ALL_TYPES, bootstrap_retries=-1)

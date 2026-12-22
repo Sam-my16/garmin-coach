@@ -3,7 +3,8 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import AsyncMock, Mock, patch
 
-from claude_agent_sdk import RateLimitEvent, RateLimitInfo, ResultMessage
+from claude_agent_sdk import AssistantMessage, RateLimitEvent, RateLimitInfo, ResultMessage
+from telegram.error import BadRequest, NetworkError
 
 with patch.dict(os.environ, LITELLM_LOCAL_MODEL_COST_MAP="True"):
     import bot
@@ -70,6 +71,46 @@ class QuotaTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "authentication_failed"):
                 await bot._generate({}, "¿Cómo dormí?", 1, [])
         self.assertFalse(backend.quota_paused())
+
+    async def test_expired_login_is_detected(self):
+        message = "Failed to authenticate: this login reached its time limit and cannot be renewed."
+        for events in (
+            [result(message, True)],
+            [result("Not logged in · Please run /login", True)],
+            [AssistantMessage(content=[], model="test", error="authentication_failed"), result("falló", True)],
+        ):
+            with self.subTest(events=events), self.assertRaises(backend.AuthExpired):
+                await backend._ask(FakeClient(*events), "hola", None)
+        texts, _, error = await backend._ask(FakeClient(result(message)), "hola", None)
+        self.assertEqual((texts, error), ([message], None))
+        self.assertFalse(backend.quota_paused())
+
+    async def test_expired_login_through_open_chat(self):
+        client = FakeClient(result("Failed to authenticate: login expired", True))
+        client.disconnect = AsyncMock()
+        with patch.object(backend._Chat, "_connect", AsyncMock(return_value=client)) as connect, patch.object(
+            backend, "_chats", {}
+        ), patch.object(backend, "_hidden", set()), patch.object(
+            local_coach.garmin, "sleep", return_value={"total_sleep_min": 455}
+        ), self.assertNoLogs("garmin-bot.claude", "ERROR"):
+            data = {}
+            backend.warm(**bot._claude_kwargs(data, 1))
+            reply = await bot._generate(data, "¿Cómo dormí anoche?", 1, [])
+            await backend.close_all()
+            connect.assert_awaited_once()
+        self.assertIn("7 h 35 min", reply)
+        self.assertIn("inicio de sesión", reply)
+        self.assertNotIn("límite de uso", reply)
+        self.assertNotIn("Failed to authenticate", reply)
+        self.assertFalse(backend.quota_paused())
+
+    async def test_telegram_errors_are_logged(self):
+        with self.assertLogs("garmin-bot", "WARNING") as logs:
+            await bot.on_error(None, Mock(error=NetworkError("getaddrinfo failed")))
+            await bot.on_error(None, Mock(error=BadRequest("chat not found")))
+            await bot.on_error(Mock(), Mock(error=NetworkError("Bad Gateway")))
+        self.assertEqual([(r.levelname, bool(r.exc_info)) for r in logs.records],
+                         [("WARNING", False), ("ERROR", True), ("ERROR", True)])
 
     async def test_no_write_replay(self):
         async def interrupted(**kwargs):

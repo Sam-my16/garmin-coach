@@ -35,6 +35,12 @@ abierta y los cambios por conversación requieren Claude. Al recibir otra pregun
 después de la renovación, el bot vuelve a intentarlo. Si desconoce la hora de
 renovación, espera cinco minutos antes de volver a probar.
 
+## Si vence el inicio de sesión de Claude
+
+El bot lo avisa y responde en modo local. Strava tampoco está disponible hasta
+renovarlo. En PowerShell, ejecutá `claude auth login` y después reiniciá la tarea
+`GarminBot` con los comandos de la sección siguiente.
+
 ## Si el bot tarda o no responde
 
 1. Comprobá que la PC esté despierta, con sesión iniciada e Internet.

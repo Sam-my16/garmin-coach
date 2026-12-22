@@ -50,6 +50,10 @@ class QuotaExceeded(RuntimeError):
     """La cuenta compartida por los chats agotó su cupo."""
 
 
+class AuthExpired(RuntimeError):
+    """Venció el login de Claude: hay que renovarlo a mano en la PC."""
+
+
 _retry_at = 0.0
 
 
@@ -62,6 +66,14 @@ def _quota_message(text: str) -> bool:
         r"you(?:'ve|’ve| have) (?:hit|reached) your (?:[\w-]+ ){0,3}limit\b|"
         r"claude (?:ai |code )?(?:usage )?limit reached|rate_limit_error|"
         r"\brate limit (?:exceeded|reached)\b|\busage limit (?:exceeded|reached)\b",
+        text, re.IGNORECASE,
+    ))
+
+
+def _auth_message(text: str) -> bool:
+    return bool(re.search(
+        r"failed to authenticate|not logged in|authentication_(?:failed|error)|"
+        r"oauth token (?:has )?(?:expired|been revoked)",
         text, re.IGNORECASE,
     ))
 
@@ -326,7 +338,7 @@ class _Chat:
                 try:
                     result = await _ask(client, text, self.session_id, self.ctx.get("on_text"),
                                         self.ctx.get("on_status"), self.ctx.get("metrics"))
-                except QuotaExceeded:
+                except (QuotaExceeded, AuthExpired):
                     raise
                 except Exception as exc:
                     if _quota_message(str(exc)):
@@ -365,6 +377,8 @@ class _Chat:
                 raise
             if isinstance(exc, QuotaExceeded):
                 log.info("Cupo de Claude agotado, modo local activo")
+            elif isinstance(exc, AuthExpired):
+                log.warning("Venció el login de Claude, modo local activo: %s", exc)
             else:
                 log.exception("chat %s: Claude Code falló", self.key)
         finally:
@@ -487,7 +501,7 @@ async def reply(
             {"run_tool": run_tool, "make_chart": make_chart, "images": images,
              "on_text": on_text, "on_status": on_status, "metrics": metrics},
         )
-    except QuotaExceeded:
+    except (QuotaExceeded, AuthExpired):
         raise
     except Exception as exc:
         if not _quota_message(str(exc)):
@@ -514,7 +528,7 @@ async def _ask(
     texts: list[str] = []
     new_session = session_id
     result_error: str | None = None
-    rejected = False
+    rejected = auth_failed = False
     resets_at = None
     partial = ""
     await client.query(text)
@@ -548,6 +562,8 @@ async def _ask(
                         metrics.tools[block.name] += 1
             if getattr(msg, "error", None) == "rate_limit":
                 rejected = True
+            elif getattr(msg, "error", None) == "authentication_failed":
+                auth_failed = True
             texts.extend(b.text for b in msg.content if isinstance(b, TextBlock))
         elif isinstance(msg, ResultMessage):
             if metrics:
@@ -563,4 +579,7 @@ async def _ask(
     if rejected or _quota_message(result_error or "") or _quota_message(final_text):
         _pause_for_quota(resets_at)
         raise QuotaExceeded()
+    # Sólo con error: una respuesta normal puede hablar de logins.
+    if result_error and (auth_failed or _auth_message(result_error)):
+        raise AuthExpired(result_error)
     return texts, new_session, result_error
