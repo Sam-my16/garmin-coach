@@ -2,6 +2,26 @@
 
 **English** · [Español](README.es.md)
 
+```mermaid
+flowchart TD
+    G([Garmin Connect]) --> D["Workouts, sleep, HRV<br/>and training plan"]
+    T([Question on Telegram]) --> C["Garmin Coach<br/>Assess load and recovery"]
+    D --> C
+    W["Weather forecast<br/>and saved goals"] -.-> C
+    C --> A(["Advice and charts<br/>on Telegram"])
+    D --> P(["Local dashboard"])
+    D -.-> M(["MCP client"])
+
+    classDef source fill:#e0e7ff,stroke:#6366f1,color:#1e1b4b
+    classDef core fill:#115e59,stroke:#0f766e,color:#ffffff
+    classDef output fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+    classDef optional fill:#fef3c7,stroke:#b45309,color:#78350f,stroke-dasharray:5 4
+    class G,T source
+    class C core
+    class A,P output
+    class W,M optional
+```
+
 A personal running coach built on your own Garmin Connect data. Chat with it on
 Telegram, see your training on a visual dashboard, or plug the same data into any
 MCP client. It runs on your PC. The bot and the dashboard speak Spanish.

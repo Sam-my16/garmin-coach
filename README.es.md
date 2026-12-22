@@ -2,6 +2,26 @@
 
 [English](README.md) · **Español**
 
+```mermaid
+flowchart TD
+    G([Garmin Connect]) --> D["Entrenamientos, sueño,<br/>HRV y plan"]
+    T([Pregunta por Telegram]) --> C["Garmin Coach<br/>Evalúa carga y recuperación"]
+    D --> C
+    W["Pronóstico del tiempo<br/>y objetivos guardados"] -.-> C
+    C --> A(["Sugerencias y gráficos<br/>por Telegram"])
+    D --> P(["Panel local"])
+    D -.-> M(["Cliente MCP"])
+
+    classDef source fill:#e0e7ff,stroke:#6366f1,color:#1e1b4b
+    classDef core fill:#115e59,stroke:#0f766e,color:#ffffff
+    classDef output fill:#ccfbf1,stroke:#0d9488,color:#134e4a
+    classDef optional fill:#fef3c7,stroke:#b45309,color:#78350f,stroke-dasharray:5 4
+    class G,T source
+    class C core
+    class A,P output
+    class W,M optional
+```
+
 Un entrenador personal de running basado en tus propios datos de Garmin Connect.
 Hablale por Telegram, mirá tu entrenamiento en un panel visual o conectá los mismos
 datos a cualquier cliente MCP. Corre en tu PC.
